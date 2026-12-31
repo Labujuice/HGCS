@@ -21,7 +21,7 @@ export const PFD: React.FC<PFDProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Dragging state
-  const [position, setPosition] = useState({ x: window.innerWidth - 350, y: 52 });
+  const [position, setPosition] = useState({ x: window.innerWidth - 780, y: 52 });
   const [isDragging, setIsDragging] = useState(false);
   const dragStart = useRef({ x: 0, y: 0 });
   const posStart = useRef({ x: 0, y: 0 });

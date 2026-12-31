@@ -1,9 +1,60 @@
 # HGCS (HTML Ground Control Station) 🚀
-![](./materials/image.png)  
+![](./materials/image.png)
 
-[繁體中文](#中文說明) | [English](#english-description)
+## 全前端架構 (2026-12-31 QGC 功能對齊 branch)
+
+HGCS 現在是**全前端**地面站: MAVLink 解析/組包、任務/參數協定狀態機、Mock 模擬飛控
+(copter + fixed-wing) 全部在瀏覽器 TypeScript 執行, 不再依賴 Python gateway。
+
+- **真實 TTY**: Web Serial API 直接接 `/dev/ttyACM*`、`/dev/ttyUSB*`、Windows COM
+  (Pixhawk USB、數傳電台)。需桌面 Chromium 系瀏覽器 + HTTPS/localhost。
+- **虛擬 TTY ACM bridge**: 瀏覽器不能開 UDP/TCP 原始 socket, 所以 `bridge/hgcs_bridge.py`
+  (Python 3 單一檔案、純標準函式庫、零 pip 依賴, Windows/Linux/macOS 同一份直譯執行)
+  把 UDP socket / TCP socket / 其他 TTY 轉到虛擬 TTY ACM 裝置, 網頁用 Web Serial 選它。
+  小界面是本地 web 界面 (stdlib http.server, 自動開瀏覽器) + CLI, 三平台同一界面。
+  Windows 虛擬端接 com0com 虛擬 COM pair (一次性驅動安裝, 見 bridge/README.md),
+  COM 開啟用 ctypes Win32 API, 不依賴 pyserial。
+- **模擬輸入以 PX4 SIH 為準** (copter `sihsim_quadx` + fixed-wing `sihsim_airplane`),
+  Mock 為離線 fallback。SIH harness: `python3 scripts/sih_harness.py copter|fixedwing|both`
+  (SIH -> PTY serial -> bridge -> 虛擬 ttyACM -> 前端 MAVLink 堆疊)。
+- **QGC 功能對齊計分**: 分母 88 項, 目標 >=71 (80.7%), 未測不計分。
+  見 [docs/QGC_PARITY_SCORECARD.md](docs/QGC_PARITY_SCORECARD.md)、
+  [docs/ISSUE-qgc-parity.md](docs/ISSUE-qgc-parity.md)、里程碑截圖/報告 [docs/reports/](docs/reports/)。
+
+![Fly mock](docs/reports/milestone-10pct.png)
+![Plan](docs/reports/view-plan.png)
+![Analyze](docs/reports/view-analyze.png)
+
+### 啟動
+
+```bash
+cd web-ui && npm install && npm run build
+# 任一靜態伺服器託管 dist/, 例如:
+python3 -m http.server 8082 --directory web-ui/dist
+# 開 http://127.0.0.1:8082  -> Connect Mock, 或 Serial ttyACM 選真實/虛擬裝置
+```
+
+```bash
+# UDP/TCP/TTY 來源經 bridge 轉虛擬 ttyACM (另一終端機):
+python3 bridge/hgcs_bridge.py --udp-listen 14540 --link /tmp/ttyACM_HGCS   # PX4 SITL
+python3 bridge/hgcs_bridge.py --tcp-connect 127.0.0.1:5760                # ArduPilot SITL
+python3 bridge/hgcs_bridge.py --tty /dev/ttyUSB0 --baud 57600             # 數傳電台
+python3 bridge/hgcs_bridge.py --gui                                       # 本地 web 小界面
+```
+
+### 測試
+
+```bash
+cd web-ui && npm test                 # mavlink + features + integration
+python3 bridge/tests/test_bridge.py   # bridge loopback
+bash scripts/pwa_offline_test.sh      # PWA 離線啟動
+python3 scripts/sih_harness.py copter # PX4 SIH copter 全流程
+```
+
+舊 Python gateway (`gateway/`) 保留為 legacy, 不再是必要路徑。以下為舊版說明。
 
 ---
+
 
 ## 中文說明
 

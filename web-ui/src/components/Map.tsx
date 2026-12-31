@@ -46,7 +46,16 @@ interface MapProps {
     lat: number,
     lon: number
   ) => void;
-  editMode: "none" | "waypoint" | "survey";
+  editMode: "none" | "waypoint" | "survey" | "fence" | "rally" | "roi";
+  tileUrl?: string;
+  tileAttribution?: string;
+  fencePolygons?: Array<Array<{ latitude: number; longitude: number }>>;
+  fenceCircles?: Array<{ latitude: number; longitude: number; radius: number }>;
+  rallyPoints?: Array<{ latitude: number; longitude: number }>;
+  adsbTraffic?: Array<{ icao: number; latitude: number; longitude: number; heading: number; callsign: string }>;
+  homePoint?: { latitude: number; longitude: number } | null;
+  roiPoint?: { latitude: number; longitude: number } | null;
+  onMapPoint?: (lat: number, lon: number) => void;
   surveyPolygonPoints: Array<{ latitude: number; longitude: number }>;
   onSurveyPointsChange: (pts: Array<{ latitude: number; longitude: number }>) => void;
   surveyGridPoints: Array<{ latitude: number; longitude: number }>;
@@ -65,6 +74,15 @@ export const FlightMap: React.FC<MapProps> = ({
   surveyPolygonPoints,
   onSurveyPointsChange,
   surveyGridPoints,
+  tileUrl,
+  tileAttribution,
+  fencePolygons = [],
+  fenceCircles = [],
+  rallyPoints = [],
+  adsbTraffic = [],
+  homePoint = null,
+  roiPoint = null,
+  onMapPoint,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -76,6 +94,10 @@ export const FlightMap: React.FC<MapProps> = ({
   const surveyMarkersRef = useRef<L.Marker[]>([]);
   const surveyPolygonRef = useRef<L.Polygon | null>(null);
   const surveyGridPolylineRef = useRef<L.Polyline | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const overlayGroupRef = useRef<L.LayerGroup | null>(null);
+  const onMapPointRef = useRef(onMapPoint);
+  onMapPointRef.current = onMapPoint;
 
   const wpsStateRef = useRef<Waypoint[]>(waypoints);
   wpsStateRef.current = waypoints;
@@ -121,13 +143,14 @@ export const FlightMap: React.FC<MapProps> = ({
     });
 
     // Satellite tile layer (Esri World Imagery — no API key needed)
-    L.tileLayer(
-      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    tileLayerRef.current = L.tileLayer(
+      tileUrl || "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
       {
         maxZoom: 19,
-        attribution: "Tiles © Esri — Source: Esri, Maxar, GeoEye, Earthstar Geographics",
+        attribution: tileAttribution || "Tiles © Esri — Source: Esri, Maxar, GeoEye, Earthstar Geographics",
       }
     ).addTo(map);
+    overlayGroupRef.current = L.layerGroup().addTo(map);
 
     // Zoom control bottom-right
     L.control.zoom({ position: "bottomright" }).addTo(map);
@@ -192,6 +215,8 @@ export const FlightMap: React.FC<MapProps> = ({
           }
           onWaypointsChangeRef.current?.(nextWps);
           onSelectWpRef.current?.(nextWps.length - 1);
+        } else if (["fence", "rally", "roi"].includes(editModeRef.current)) {
+          onMapPointRef.current?.(parseFloat(lat.toFixed(6)), parseFloat(lng.toFixed(6)));
         } else if (editModeRef.current === "survey") {
           const updatedPts = [...surveyPointsRef.current, {
             latitude: parseFloat(lat.toFixed(6)),
@@ -611,6 +636,43 @@ export const FlightMap: React.FC<MapProps> = ({
   };
 
   // ─── Render ────────────────────────────────────────────────
+  // ─── Tile source switching (F3) ─────────────────────────────
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !tileUrl) return;
+    if (tileLayerRef.current) tileLayerRef.current.remove();
+    tileLayerRef.current = L.tileLayer(tileUrl, {
+      maxZoom: 19,
+      attribution: tileAttribution || "",
+    }).addTo(map);
+    tileLayerRef.current.bringToBack();
+  }, [tileUrl, tileAttribution]);
+
+  // ─── Fence / rally / ADS-B / home / ROI overlays ────────────
+  useEffect(() => {
+    const group = overlayGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+    fencePolygons.forEach((poly) => {
+      if (poly.length >= 2) L.polygon(poly.map((p) => [p.latitude, p.longitude] as [number, number]),
+        { color: "#ef4444", fillColor: "#ef4444", fillOpacity: 0.08, weight: 2 }).addTo(group);
+      poly.forEach((p) => L.circleMarker([p.latitude, p.longitude], { radius: 4, color: "#ef4444" }).addTo(group));
+    });
+    fenceCircles.forEach((c) => L.circle([c.latitude, c.longitude],
+      { radius: c.radius, color: "#f97316", fillOpacity: 0.06, weight: 2 }).addTo(group));
+    rallyPoints.forEach((p, i) => L.marker([p.latitude, p.longitude], {
+      icon: L.divIcon({ html: `<div style="background:#eab308;color:#111;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:10px;border:2px solid #fff">R${i + 1}</div>`, className: "rally-div", iconSize: [22, 22], iconAnchor: [11, 11] }),
+    }).addTo(group));
+    adsbTraffic.forEach((t) => L.marker([t.latitude, t.longitude], {
+      icon: L.divIcon({ html: `<div style="transform:rotate(${t.heading}deg);color:#facc15;font-size:18px">✈</div><div style="color:#facc15;font-size:8px;font-family:monospace">${t.callsign || t.icao}</div>`, className: "adsb-div", iconSize: [30, 30], iconAnchor: [15, 15] }),
+    }).addTo(group));
+    if (homePoint) L.marker([homePoint.latitude, homePoint.longitude], {
+      icon: L.divIcon({ html: `<div style="background:#0ea5e9;color:#fff;border-radius:4px;padding:1px 5px;font-weight:800;font-size:10px;border:1px solid #fff">HOME</div>`, className: "home-div", iconSize: [44, 18], iconAnchor: [22, 9] }),
+    }).addTo(group);
+    if (roiPoint) L.circleMarker([roiPoint.latitude, roiPoint.longitude],
+      { radius: 9, color: "#ec4899", weight: 3, fillOpacity: 0.2 }).addTo(group);
+  }, [fencePolygons, fenceCircles, rallyPoints, adsbTraffic, homePoint, roiPoint]);
+
   return (
     <div className="fullscreen-map-container">
       {/* Leaflet target div */}

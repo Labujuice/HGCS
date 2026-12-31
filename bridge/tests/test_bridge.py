@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""Loopback tests for bridge/hgcs_bridge.py (standard library only).
+
+Run from the repo root:
+
+    python3 bridge/tests/test_bridge.py
+    python3 -m unittest bridge.tests.test_bridge   # also works if
+                                                   # bridge/ is a package
+                                                   # on sys.path; the
+                                                   # direct form above is
+                                                   # the supported one.
+
+Every test is local loopback (UDP/TCP on 127.0.0.1, PTY pairs) with
+hard timeouts so a broken bridge fails instead of hanging.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import random
+import select
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+
+import hgcs_bridge  # noqa: E402
+from hgcs_bridge import (  # noqa: E402
+    SourceConfig,
+    VirtualTtyBridge,
+    WindowsSerialPort,
+    make_web_server,
+)
+
+TIMEOUT = 5.0
+
+
+def read_exactly_fd(fd: int, count: int, timeout: float = TIMEOUT) -> bytes:
+    """Read exactly ``count`` bytes from a nonblocking fd or raise."""
+    chunks = []
+    got = 0
+    deadline = time.monotonic() + timeout
+    while got < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"read_exactly_fd: got {got}/{count} bytes")
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            raise TimeoutError(f"read_exactly_fd: got {got}/{count} bytes")
+        data = os.read(fd, count - got)
+        if not data:
+            raise EOFError(f"read_exactly_fd: EOF at {got}/{count} bytes")
+        chunks.append(data)
+        got += len(data)
+    return b"".join(chunks)
+
+
+def read_exactly_sock(sock: socket.socket, count: int,
+                      timeout: float = TIMEOUT) -> bytes:
+    chunks = []
+    got = 0
+    sock.settimeout(timeout)
+    while got < count:
+        data = sock.recv(count - got)
+        if not data:
+            raise EOFError(f"read_exactly_sock: EOF at {got}/{count} bytes")
+        chunks.append(data)
+        got += len(data)
+    return b"".join(chunks)
+
+
+def write_all_fd(fd: int, data: bytes, timeout: float = TIMEOUT) -> None:
+    view = memoryview(data)
+    deadline = time.monotonic() + timeout
+    while view:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("write_all_fd timed out")
+        _, ready, _ = select.select([], [fd], [], remaining)
+        if not ready:
+            raise TimeoutError("write_all_fd timed out")
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+class BridgeTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.link = os.path.join(self.tmp.name, "ttyACM_HGCS")
+        self.bridge: VirtualTtyBridge | None = None
+        self.slave_fd: int | None = None
+
+    def tearDown(self) -> None:
+        if self.slave_fd is not None:
+            os.close(self.slave_fd)
+            self.slave_fd = None
+        if self.bridge is not None:
+            self.bridge.stop()
+            self.bridge = None
+        self.tmp.cleanup()
+
+    def start_bridge(self, config: SourceConfig) -> VirtualTtyBridge:
+        self.bridge = VirtualTtyBridge(config, link_path=self.link)
+        self.bridge.start()
+        return self.bridge
+
+    def open_virtual_device(self) -> int:
+        """Open the virtual device through the symlink, like the browser."""
+        fd = os.open(self.link, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        self.slave_fd = fd
+        return fd
+
+
+class TestUdp(BridgeTestCase):
+    def test_udp_listen_roundtrip(self) -> None:
+        bridge = self.start_bridge(
+            SourceConfig.udp_listen(0, host="127.0.0.1")
+        )
+        slave = self.open_virtual_device()
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.settimeout(TIMEOUT)
+        # Connected UDP + send(): some sandboxes block sendto() outright.
+        udp.connect(("127.0.0.1", bridge.source_port))
+        try:
+            payload = bytes(range(256)) * 4  # binary, incl. 0x00 / 0xff
+            udp.send(payload)
+            self.assertEqual(read_exactly_fd(slave, len(payload)), payload)
+
+            reply = b"\xfd\x09\x00mavlink-ish\x00\xff"
+            write_all_fd(slave, reply)
+            data, _addr = udp.recvfrom(65536)
+            self.assertEqual(data, reply)
+        finally:
+            udp.close()
+
+    def test_udp_connect_roundtrip(self) -> None:
+        peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        peer.bind(("127.0.0.1", 0))
+        peer.settimeout(TIMEOUT)
+        try:
+            self.start_bridge(
+                SourceConfig.udp_connect("127.0.0.1", peer.getsockname()[1])
+            )
+            slave = self.open_virtual_device()
+
+            write_all_fd(slave, b"from-browser")
+            data, _addr = peer.recvfrom(65536)
+            self.assertEqual(data, b"from-browser")
+
+            peer.connect(_addr)  # send(), not sendto(): see UDP-listen test
+            peer.send(b"from-sitl")
+            self.assertEqual(
+                read_exactly_fd(slave, len(b"from-sitl")), b"from-sitl"
+            )
+        finally:
+            peer.close()
+
+
+class TestTcp(BridgeTestCase):
+    def _fake_flight_controller(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        server.settimeout(TIMEOUT)
+        return server
+
+    def test_tcp_connect_roundtrip(self) -> None:
+        server = self._fake_flight_controller()
+        try:
+            self.start_bridge(
+                SourceConfig.tcp_connect("127.0.0.1", server.getsockname()[1])
+            )
+            slave = self.open_virtual_device()
+            conn, _addr = server.accept()
+            try:
+                conn.sendall(b"heartbeat-from-fc")
+                self.assertEqual(
+                    read_exactly_fd(slave, len(b"heartbeat-from-fc")),
+                    b"heartbeat-from-fc",
+                )
+                write_all_fd(slave, b"param-request")
+                self.assertEqual(
+                    read_exactly_sock(conn, len(b"param-request")),
+                    b"param-request",
+                )
+            finally:
+                conn.close()
+        finally:
+            server.close()
+
+    def test_tcp_listen_roundtrip(self) -> None:
+        bridge = self.start_bridge(
+            SourceConfig.tcp_listen(0, host="127.0.0.1")
+        )
+        slave = self.open_virtual_device()
+        client = socket.create_connection(
+            ("127.0.0.1", bridge.source_port), timeout=TIMEOUT
+        )
+        try:
+            client.sendall(b"tcp-client-to-browser")
+            self.assertEqual(
+                read_exactly_fd(slave, len(b"tcp-client-to-browser")),
+                b"tcp-client-to-browser",
+            )
+            write_all_fd(slave, b"browser-to-tcp-client")
+            self.assertEqual(
+                read_exactly_sock(client, len(b"browser-to-tcp-client")),
+                b"browser-to-tcp-client",
+            )
+        finally:
+            client.close()
+
+    def test_tcp_reconnect_after_drop(self) -> None:
+        server = self._fake_flight_controller()
+        try:
+            self.start_bridge(
+                SourceConfig.tcp_connect(
+                    "127.0.0.1", server.getsockname()[1],
+                    reconnect=True, reconnect_delay=0.1,
+                )
+            )
+            slave = self.open_virtual_device()
+            conn1, _ = server.accept()
+            conn1.sendall(b"first")
+            self.assertEqual(read_exactly_fd(slave, 5), b"first")
+            conn1.close()  # flight controller "reboots"
+
+            conn2, _ = server.accept()  # bridge must reconnect by itself
+            try:
+                conn2.sendall(b"second")
+                self.assertEqual(read_exactly_fd(slave, 6), b"second")
+                write_all_fd(slave, b"back")
+                self.assertEqual(read_exactly_sock(conn2, 4), b"back")
+            finally:
+                conn2.close()
+            self.assertGreaterEqual(self.bridge.stats["reconnects"], 1)
+        finally:
+            server.close()
+
+    def test_64k_random_segmented_no_loss(self) -> None:
+        server = self._fake_flight_controller()
+        rng = random.Random(20261231)
+        payload = rng.randbytes(64 * 1024)
+        digest = hashlib.sha256(payload).hexdigest()
+        try:
+            self.start_bridge(
+                SourceConfig.tcp_connect("127.0.0.1", server.getsockname()[1])
+            )
+            slave = self.open_virtual_device()
+            conn, _addr = server.accept()
+            try:
+                # source -> virtual device, random segmentation,
+                # reader runs concurrently so PTY buffers never stall.
+                received: dict[str, bytes] = {}
+
+                def reader() -> None:
+                    received["data"] = read_exactly_fd(
+                        slave, len(payload), timeout=15.0
+                    )
+
+                thread = threading.Thread(target=reader, daemon=True)
+                thread.start()
+                offset = 0
+                while offset < len(payload):
+                    step = rng.randint(1, 8192)
+                    conn.sendall(payload[offset:offset + step])
+                    offset += step
+                thread.join(15.0)
+                self.assertFalse(thread.is_alive(), "reader thread stuck")
+                self.assertEqual(
+                    hashlib.sha256(received["data"]).hexdigest(), digest
+                )
+
+                # virtual device -> source, random segmentation.
+                def writer() -> None:
+                    off = 0
+                    while off < len(payload):
+                        step = rng.randint(1, 8192)
+                        write_all_fd(
+                            slave, payload[off:off + step], timeout=15.0
+                        )
+                        off += step
+
+                thread = threading.Thread(target=writer, daemon=True)
+                thread.start()
+                data = read_exactly_sock(conn, len(payload), timeout=15.0)
+                thread.join(15.0)
+                self.assertFalse(thread.is_alive(), "writer thread stuck")
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+            finally:
+                conn.close()
+        finally:
+            server.close()
+
+
+class TestTty(BridgeTestCase):
+    def test_tty_source_roundtrip(self) -> None:
+        import tty as tty_module
+
+        fake_master, fake_slave = os.openpty()
+        try:
+            tty_module.setraw(fake_slave)
+            os.set_blocking(fake_master, False)
+            self.start_bridge(
+                SourceConfig.tty(os.ttyname(fake_slave), baud=57600)
+            )
+            slave = self.open_virtual_device()
+
+            write_all_fd(fake_master, b"telemetry-down")
+            self.assertEqual(
+                read_exactly_fd(slave, len(b"telemetry-down")),
+                b"telemetry-down",
+            )
+            write_all_fd(slave, b"telemetry-up")
+            self.assertEqual(
+                read_exactly_fd(fake_master, len(b"telemetry-up")),
+                b"telemetry-up",
+            )
+        finally:
+            os.close(fake_master)
+            os.close(fake_slave)
+
+
+class TestLifecycle(BridgeTestCase):
+    def test_stop_removes_symlink(self) -> None:
+        bridge = self.start_bridge(
+            SourceConfig.udp_listen(0, host="127.0.0.1")
+        )
+        self.assertTrue(os.path.islink(self.link))
+        self.assertEqual(os.readlink(self.link), bridge.slave_path)
+        self.assertTrue(os.path.exists(self.link))
+        bridge.stop()
+        self.assertFalse(os.path.lexists(self.link))
+        bridge.stop()  # double stop is a no-op, must not raise
+        self.bridge = None  # already stopped; tearDown would redo it
+
+    def test_stats_count_forwarded_bytes(self) -> None:
+        bridge = self.start_bridge(
+            SourceConfig.udp_listen(0, host="127.0.0.1")
+        )
+        slave = self.open_virtual_device()
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.settimeout(TIMEOUT)
+        udp.connect(("127.0.0.1", bridge.source_port))
+        try:
+            udp.send(b"1234567890")
+            self.assertEqual(read_exactly_fd(slave, 10), b"1234567890")
+            write_all_fd(slave, b"abcde")
+            data, _ = udp.recvfrom(65536)
+            self.assertEqual(data, b"abcde")
+            # Counters are updated by the bridge thread; give it a beat.
+            deadline = time.monotonic() + TIMEOUT
+            while time.monotonic() < deadline:
+                stats = bridge.stats
+                if (stats["bytes_source_to_pty"] >= 10
+                        and stats["bytes_pty_to_source"] >= 5):
+                    break
+                time.sleep(0.02)
+            self.assertGreaterEqual(stats["bytes_source_to_pty"], 10)
+            self.assertGreaterEqual(stats["bytes_pty_to_source"], 5)
+        finally:
+            udp.close()
+
+
+class TestWebApi(BridgeTestCase):
+    """Local web interface: HTML page + JSON start/status/stop API."""
+
+    def _request(self, base, path, payload=None):
+        if payload is None:
+            req = urllib.request.Request(base + path)
+        else:
+            req = urllib.request.Request(
+                base + path,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8")
+
+    def test_web_interface_udp_roundtrip(self) -> None:
+        server = make_web_server("127.0.0.1", 0)  # random free port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.settimeout(TIMEOUT)
+        try:
+            status, html = self._request(base, "/")
+            self.assertEqual(status, 200)
+            self.assertIn("HGCS virtual-serial bridge", html)
+            self.assertIn("/api/start", html)
+
+            status, body = self._request(base, "/api/status")
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(body)["running"])
+
+            # Bad source kind -> 400, bridge stays stopped.
+            status, body = self._request(
+                base, "/api/start", {"kind": "carrier-pigeon"})
+            self.assertEqual(status, 400)
+            self.assertFalse(json.loads(body)["ok"])
+
+            status, body = self._request(base, "/api/start", {
+                "kind": "udp-listen", "host": "127.0.0.1", "port": 0,
+                "link_path": self.link,
+            })
+            self.assertEqual(status, 200, body)
+            started = json.loads(body)
+            self.assertTrue(started["running"])
+            self.assertEqual(started["virtual_device"], self.link)
+            udp_port = started["source_port"]
+            self.assertIsInstance(udp_port, int)
+            self.assertTrue(os.path.islink(self.link))
+
+            slave = self.open_virtual_device()
+            udp.connect(("127.0.0.1", udp_port))
+            udp.send(b"web-api-down")
+            self.assertEqual(
+                read_exactly_fd(slave, len(b"web-api-down")), b"web-api-down")
+            write_all_fd(slave, b"web-api-up")
+            data, _addr = udp.recvfrom(65536)
+            self.assertEqual(data, b"web-api-up")
+
+            status, body = self._request(base, "/api/status")
+            self.assertEqual(status, 200)
+            info = json.loads(body)
+            self.assertTrue(info["running"])
+            self.assertGreaterEqual(
+                info["stats"]["bytes_source_to_virtual"], len(b"web-api-down"))
+            self.assertGreaterEqual(
+                info["stats"]["bytes_virtual_to_source"], len(b"web-api-up"))
+            self.assertTrue(info["log"])
+
+            status, body = self._request(base, "/api/stop", {})
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(body)["running"])
+            self.assertFalse(os.path.lexists(self.link))
+
+            # Stop is idempotent; unknown route is a JSON 404.
+            status, _body = self._request(base, "/api/stop", {})
+            self.assertEqual(status, 200)
+            status, body = self._request(base, "/api/nope")
+            self.assertEqual(status, 404)
+            self.assertFalse(json.loads(body)["ok"])
+        finally:
+            udp.close()
+            server.controller.stop_bridge()
+            server.shutdown()
+            server.server_close()
+            thread.join(TIMEOUT)
+
+
+class TestWindowsStructure(unittest.TestCase):
+    """Windows ctypes path: structure checks only.
+
+    This dev machine is Linux, so the Win32 calls themselves are NOT
+    exercised here -- these tests only prove the module imports
+    cleanly off Windows, the DCB/COMMTIMEOUTS layouts exist, and the
+    public API accepts Windows-style configuration.  Real Windows +
+    com0com behaviour remains unverified (see bridge/README.md).
+    """
+
+    def test_import_has_no_gui_or_pip_deps(self) -> None:
+        self.assertNotIn("tkinter", sys.modules)
+        with open(hgcs_bridge.__file__, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertNotIn("import tkinter", source)
+        self.assertNotIn("import serial", source)
+        # windll must only be touched behind the Windows guard.
+        self.assertIn("ctypes.windll.kernel32", source)
+        self.assertIn("if not IS_WINDOWS", source)
+
+    def test_dcb_and_timeouts_layout(self) -> None:
+        dcb_fields = {name for name, *_ in hgcs_bridge._DCB._fields_}
+        for expected in ("DCBlength", "BaudRate", "ByteSize", "Parity",
+                         "StopBits", "fBinary", "fDtrControl",
+                         "fRtsControl"):
+            self.assertIn(expected, dcb_fields)
+        # MSDN: sizeof(DCB) == 28 on Win32/Win64.
+        self.assertEqual(ctypes.sizeof(hgcs_bridge._DCB), 28)
+        timeout_fields = [name for name, *_ in
+                          hgcs_bridge._COMMTIMEOUTS._fields_]
+        self.assertEqual(timeout_fields, [
+            "ReadIntervalTimeout", "ReadTotalTimeoutMultiplier",
+            "ReadTotalTimeoutConstant", "WriteTotalTimeoutMultiplier",
+            "WriteTotalTimeoutConstant",
+        ])
+        self.assertEqual(ctypes.sizeof(hgcs_bridge._COMMTIMEOUTS), 20)
+
+    def test_windows_serial_port_guards_off_windows(self) -> None:
+        port = WindowsSerialPort("COM10", baud=57600)
+        self.assertEqual(port.port, "COM10")
+        self.assertEqual(port._device_path(), "\\\\.\\COM10")
+        self.assertFalse(port.is_open)
+        if not sys.platform.startswith("win"):
+            with self.assertRaises(RuntimeError):
+                port.open()
+
+    def test_windows_style_config_constructs(self) -> None:
+        config = SourceConfig.tty("COM3", baud=115200)
+        bridge = VirtualTtyBridge(config, virtual_com="COM10")
+        self.assertEqual(bridge.virtual_com, "COM10")
+        self.assertEqual(bridge.stats["virtual_com"], "COM10")
+        self.assertIn("COM3", bridge.stats["source"])
+        self.assertFalse(bridge.running)
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromModule(
+        sys.modules[__name__]
+    )
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    passed = (
+        result.testsRun
+        - len(result.failures)
+        - len(result.errors)
+        - len(result.skipped)
+    )
+    print(
+        f"PASS={passed} FAIL={len(result.failures)} "
+        f"ERROR={len(result.errors)} SKIPPED={len(result.skipped)} "
+        f"TOTAL={result.testsRun}"
+    )
+    sys.exit(0 if result.wasSuccessful() else 1)
