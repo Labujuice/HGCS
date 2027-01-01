@@ -101,3 +101,23 @@ G3 Follow-me 實機、I4 FW SIH 完整降落、I8 SIH 雙機型 harness 全 PASS
 - MAVFTP 寫入類 opcode 未實作;vehicle.ts 未被 App 完整改用
 - npm audit 未重驗(sandbox 限制)
 - A1/D14/F6/G3/I4 維持計 0
+
+## 第二輪 review (d1d889e) 殘留 1-8 修復
+
+1. E9 MAVFTP: App 刪自寫 ftpRequest/mavftpListImpl/mavftpDownloadImpl 重複實作,
+   改接 protocol.ts client.ftpListDirectory/ftpDownloadFile; MockVehicle FTP
+   正確化 (虛擬檔案表、NAK FileNotFound、session 配置/釋放、/empty 空檔)。
+   新增真測試走 client 下載/分頁/NAK/空檔 (4096B 多 chunk 逐 byte 驗證、
+   空檔零次 READ), E9 維持 PASS 有完整證據。
+2. onMapWaypoints: dead no-op 移除; 純函數 applyMapWaypoints (planio.ts)
+   identity 追蹤原始索引, 插入+拖曳混合寫對索引, 有測試。
+3. 心跳 watchdog 只認 isAutopilot (compid 0/1) heartbeat 刷新。
+4. PlanPanel ↑/✕ 同步 selectedWp (含 Clear editor)。
+5. codec 丟包: gap>128 視為亂序不計、不更新 last; 測試 10->12->11 不計 254。
+6. 地形淨空依 pt.frame 區分 AMSL (0/5) 與相對高度 (3/6)。
+7. 文件矛盾清: README hls.js 已懶載入、scorecard I4 敘述與 PNG 引用、
+   README reports 敘述、SettingsPanel /tmp/ttyACM_HGCS symlink 未實測警告。
+8. FlyPanel screenshot 無影片明確提示不下載全黑; 8 個數值輸入擋 NaN;
+   orbit 高度吃面板 gotoAlt (api.orbit 加 alt 參數, onGuided 傳 g.alt)。
+
+分數維持 81/88 (E9 補測後證據成立, 無新增扣分)。

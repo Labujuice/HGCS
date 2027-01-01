@@ -67,6 +67,11 @@ export const SettingsPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
           Browsers cannot open UDP/TCP sockets. Run the small bridge, then in this page choose
           <b> Serial</b> and pick the virtual device it prints (<span className="hgcs-mono">/tmp/ttyACM_HGCS</span>).
         </div>
+        <div className="hgcs-notice" style={{ marginTop: 8 }}>
+          ⚠ Linux 未實測: Web Serial device picker 是否列得出 <span className="hgcs-mono">/tmp/ttyACM_HGCS</span> 這個
+          symlink 虛擬裝置尚未在實機驗證, 瀏覽器可能根本不顯示它; 若選不到, 這條 bridge→虛擬 ttyACM 路徑在
+          Linux 上即不通, 請改接真實 <span className="hgcs-mono">/dev/ttyACM*</span> 裝置。不要假設已通。
+        </div>
         <div className="hgcs-mono" style={{ marginTop: 8 }}>{`# PX4 SITL (UDP 14540)
 python3 bridge/hgcs_bridge.py --udp-listen 14540 --link /tmp/ttyACM_HGCS
 

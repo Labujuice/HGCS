@@ -120,7 +120,8 @@ PX4 v1.18 自備 build, 以 PX4_DIR 指定 (見 scripts/README.md; 10040_sihsim_
 - 前端 unit/integration: `cd web-ui && npm test` (mavlink codec/modes/protocol + features + integration actions)
 - Bridge loopback: `python3 bridge/tests/test_bridge.py`
 - PX4 SIH copter: `python3 scripts/sih_harness.py copter` (heartbeat/mission/arm/takeoff/land 全 PASS)
-- 截圖: docs/reports/milestone-*.png, view-*.png (Fly/Plan/Setup/Analyze/Settings/FW/MJPEG/PWA offline)
+- 里程碑報告: docs/reports/milestone-*.md, pr9-fix-report.md (截圖 PNG 未隨 PR 上傳, 改以 HTML 報告另行交付; repo 內 docs/reports/ 僅含 .md)
 - PWA offline: `bash scripts/pwa_offline_test.sh` PASS
 - 未測/未做 (計 0): A1 真實 ttyACM 瀏覽器選擇器實機、D14 韌體刷寫、F5 HLS/WebRTC 實流未重驗 (hls.js 已加)、F6 錄影實測、
-  G3 Follow-me 實機定位、I4 FW SIH 完整 land/disarm (已 arm/takeoff 39.8m/airspeed 8.2/mission, 落地彈跳未乾淨 disarm)。
+  G3 Follow-me 實機定位、I4 FW SIH 完整流程 (harness 真檢查後 FW mission seq 未推進, 與 I8 同一證據;
+  arm/takeoff/airspeed 曾達 39.8m/8.2, 但 mission 未推進、落地未乾淨 disarm, 計 0)。

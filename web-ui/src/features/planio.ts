@@ -699,3 +699,60 @@ export function diffParams(a: ParamInput, b: ParamInput): ParamDiff {
   }
   return diff;
 }
+
+/** Map-editor waypoint shape (components/Map.tsx Waypoint, structural). */
+export interface MapWaypointEdit {
+  command: "TAKEOFF" | "WAYPOINT" | "LAND" | "RTL" | "LOITER";
+  latitude: number;
+  longitude: number;
+  altitude: number;
+  hold_time?: number;
+  /** Index into the mission array this marker came from; absent = new. */
+  missionIndex?: number;
+}
+
+/**
+ * Apply a map-editor waypoint list to a mission: existing items
+ * (missionIndex set) update in place — dragging must not wipe
+ * param2-4/frame or move DO_* items — and genuinely new waypoints are
+ * inserted after the preceding existing item (so a new point added
+ * before a trailing RTL lands before it).
+ *
+ * Existing items are tracked by identity (their original index), not by
+ * their current array position: inserting a new item shifts every later
+ * position, so writing a subsequent dragged item at its stale
+ * missionIndex would overwrite the inserted item / a neighbour. A single
+ * call may mix inserts and drags in any order. Input is not mutated.
+ */
+export function applyMapWaypoints(
+  mission: readonly MissionItem[],
+  wps: readonly MapWaypointEdit[],
+): MissionItem[] {
+  const cmdMap: Record<MapWaypointEdit["command"], number> = {
+    TAKEOFF: 22, WAYPOINT: 16, LAND: 21, RTL: 20, LOITER: 19,
+  };
+  const out = [...mission];
+  // Parallel to `out`: original mission index of each slot, null = inserted.
+  const origin: (number | null)[] = mission.map((_, i) => i);
+  let insertAfter = -1; // position in `out` of the last placed item
+  for (const w of wps) {
+    const at = w.missionIndex != null ? origin.indexOf(w.missionIndex) : -1;
+    if (at >= 0) {
+      const orig = out[at];
+      out[at] = {
+        ...orig, lat: w.latitude, lon: w.longitude, alt: w.altitude,
+        param1: w.hold_time ?? orig.param1,
+      };
+      insertAfter = at;
+    } else {
+      const pos = insertAfter + 1;
+      out.splice(pos, 0, {
+        command: cmdMap[w.command], frame: 3, lat: w.latitude, lon: w.longitude,
+        alt: w.altitude, param1: w.hold_time ?? 0, param2: 0, param3: 0, param4: 0,
+      });
+      origin.splice(pos, 0, null);
+      insertAfter = pos;
+    }
+  }
+  return out;
+}

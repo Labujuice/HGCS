@@ -174,6 +174,37 @@ test('parser skips v2 signature bytes on signed frames', () => {
   assert.equal(parser.stats.rxPackets, 2);
 });
 
+test('seq gap tracking tolerates out-of-order and duplicate packets', () => {
+  const hb = (seq: number) => encodeMessage(0,
+    { type: 2, autopilot: 12, base_mode: 81, custom_mode: 0, system_status: 3, mavlink_version: 3 },
+    1, 1, seq, 2);
+  const parser = new MavlinkParser();
+  // 12 arriving before 11 infers one lost packet; the late 11 must not
+  // then be counted as a 254-packet loss burst.
+  for (const seq of [10, 12, 11, 13]) parser.push(hb(seq));
+  assert.equal(parser.stats.droppedPackets, 1);
+  assert.equal(parser.stats.seqGapEvents, 1);
+  parser.push(hb(13)); // duplicate of the last seq
+  parser.push(hb(11)); // stale retransmit
+  assert.equal(parser.stats.droppedPackets, 1);
+  assert.equal(parser.stats.seqGapEvents, 1);
+});
+
+test('seq gap tracking still counts real loss and wraps 255 -> 0', () => {
+  const hb = (seq: number) => encodeMessage(0,
+    { type: 2, autopilot: 12, base_mode: 81, custom_mode: 0, system_status: 3, mavlink_version: 3 },
+    1, 1, seq, 2);
+  const parser = new MavlinkParser();
+  for (const seq of [250, 253]) parser.push(hb(seq)); // 251, 252 lost
+  assert.equal(parser.stats.droppedPackets, 2);
+  assert.equal(parser.stats.seqGapEvents, 1);
+  for (const seq of [254, 255, 0, 1]) parser.push(hb(seq)); // clean wrap
+  assert.equal(parser.stats.droppedPackets, 2);
+  parser.push(hb(4)); // 2, 3 lost after the wrap
+  assert.equal(parser.stats.droppedPackets, 4);
+  assert.equal(parser.stats.seqGapEvents, 2);
+});
+
 test('messageName falls back for unknown ids', () => {
   assert.equal(messageName(76), 'COMMAND_LONG');
   assert.equal(messageName(9999), 'UNKNOWN_9999');

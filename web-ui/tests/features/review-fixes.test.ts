@@ -18,7 +18,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { importPlan, exportPlan } from "../../src/features/planio.ts";
+import { importPlan, exportPlan, applyMapWaypoints } from "../../src/features/planio.ts";
+import type { MissionItem } from "../../src/features/planio.ts";
 import { parseTlog } from "../../src/features/logs.ts";
 import { gamepadToManualControl } from "../../src/features/joystick.ts";
 import {
@@ -26,7 +27,7 @@ import {
 } from "../../src/mavlink/modes.ts";
 import { VehicleState } from "../../src/mavlink/vehicle.ts";
 import { MavlinkParser } from "../../src/mavlink/codec.ts";
-import { MavlinkClient } from "../../src/mavlink/protocol.ts";
+import { MavlinkClient, MavFtpError } from "../../src/mavlink/protocol.ts";
 import { createMemoryPair } from "../../src/mavlink/transport.ts";
 import { MockVehicle } from "../../src/mavlink/mockVehicle.ts";
 
@@ -311,4 +312,149 @@ test("ftp: NAK (opcode 129) is surfaced, list entries keep NUL separators", asyn
   assert.ok(entries.some((e) => e.startsWith("D")), "directory entry present");
   mv.stop();
   await client.close();
+});
+
+// ------------------------------------------- FTP client (protocol.ts path)
+// Review2 #1: App now delegates to MavlinkClient.ftpListDirectory /
+// ftpDownloadFile; these walk the real client against MockVehicle
+// (previously only raw sendMessage(110) replies were checked).
+async function ftpRig() {
+  const [a, b] = createMemoryPair();
+  const mv = new MockVehicle(b, { sysid: 1, vehicleKind: "copter", intervalMs: 50 } as never);
+  mv.start();
+  const client = new MavlinkClient(a, { heartbeatIntervalMs: 200 });
+  // Record every FTP reply's req_opcode/offset so chunking is observable.
+  const replies: { opcode: number; reqOpcode: number; offset: number; size: number }[] = [];
+  client.onMessage((m) => {
+    if (m.msgid !== 110) return;
+    const p = m.fields.payload as number[];
+    replies.push({
+      opcode: p[3], reqOpcode: p[5], size: p[4],
+      offset: ((p[8] ?? 0) | ((p[9] ?? 0) << 8) | ((p[10] ?? 0) << 16) | ((p[11] ?? 0) << 24)) >>> 0,
+    });
+  });
+  await client.open();
+  return {
+    client, replies,
+    stop: async () => { mv.stop(); await client.close(); },
+  };
+}
+
+test("ftp client: ftpListDirectory parses entries and pages to EOF", async () => {
+  const { client, replies, stop } = await ftpRig();
+  try {
+    const root = await client.ftpListDirectory(1, "/");
+    assert.deepEqual(root, [
+      { type: "directory", name: "log" },
+      { type: "file", name: "parameters.bson", size: 4096 },
+      { type: "file", name: "dataman", size: 8192 },
+      { type: "file", name: "empty", size: 0 },
+    ]);
+    // Pagination: first page at offset 0, then offset=4 -> NAK EOF ends it.
+    const listOffsets = replies.filter((r) => r.reqOpcode === 3).map((r) => r.offset);
+    assert.deepEqual(listOffsets, [0, 4], "list must page with entry-count offset until EOF");
+    const logs = await client.ftpListDirectory(1, "/log");
+    assert.deepEqual(logs.map((e) => [e.name, e.size]), [
+      ["2026-12-31_1.ulg", 184320], ["2026-12-31_2.ulg", 96256],
+    ]);
+  } finally { await stop(); }
+});
+
+test("ftp client: ftpDownloadFile assembles multi-chunk file (>239 bytes)", async () => {
+  const { client, replies, stop } = await ftpRig();
+  try {
+    const data = await client.ftpDownloadFile(1, "/parameters.bson"); // 4096 bytes
+    assert.equal(data.length, 4096);
+    for (let i = 0; i < data.length; i++) {
+      assert.equal(data[i], i & 0xff, `byte ${i} (mock pattern offset+i)`);
+    }
+    const reads = replies.filter((r) => r.reqOpcode === 5);
+    assert.equal(reads.length, Math.ceil(4096 / 239), "one READ per <=239-byte chunk");
+    assert.deepEqual(reads.map((r) => r.offset),
+      Array.from({ length: reads.length }, (_, i) => i * 239),
+      "READ offsets advance by chunk size, no repeats/gaps");
+    assert.ok(reads.every((r) => r.opcode === 128 && r.size <= 239));
+    assert.equal(reads[reads.length - 1].size, 4096 - 239 * (reads.length - 1),
+      "final short chunk carries the remainder");
+    // Session terminated afterwards (best-effort TerminateSession acked).
+    assert.ok(replies.some((r) => r.reqOpcode === 1 && r.opcode === 128));
+  } finally { await stop(); }
+});
+
+test("ftp client: NAK FileNotFound rejects download and list", async () => {
+  const { client, stop } = await ftpRig();
+  try {
+    const isNotFound = (e: unknown) => e instanceof MavFtpError && e.code === 10;
+    await assert.rejects(client.ftpDownloadFile(1, "/no-such-file.bin"), isNotFound,
+      "downloading a nonexistent file must reject with MavFtpError code 10");
+    await assert.rejects(client.ftpListDirectory(1, "/no-such-dir"), isNotFound);
+    // A failed open must not poison the client: a real download still works.
+    const data = await client.ftpDownloadFile(1, "/empty");
+    assert.equal(data.length, 0);
+  } finally { await stop(); }
+});
+
+test("ftp client: empty file downloads as 0 bytes without any READ", async () => {
+  const { client, replies, stop } = await ftpRig();
+  try {
+    const data = await client.ftpDownloadFile(1, "/empty");
+    assert.equal(data.length, 0, "0-byte file returns empty, not an error");
+    assert.equal(replies.filter((r) => r.reqOpcode === 5).length, 0,
+      "fileSize 0 must not issue a ReadFile (review2 App.tsx:618 bug)");
+    assert.ok(replies.some((r) => r.reqOpcode === 4 && r.opcode === 128),
+      "OpenFileRO still happened");
+  } finally { await stop(); }
+});
+
+// --------------------------------------------- onMapWaypoints index shift
+// Review2 #2: one call mixing an insert with drags of later existing items
+// must not write dragged items at stale (pre-insert) missionIndex values.
+const mi = (command: number, lat: number, extra: Partial<MissionItem> = {}): MissionItem => ({
+  command, frame: 3, lat, lon: 121, alt: 30, param1: 0, param2: 0, param3: 0, param4: 0, ...extra,
+});
+const wp = (command: "TAKEOFF" | "WAYPOINT" | "RTL", lat: number, missionIndex?: number) => ({
+  command, latitude: lat, longitude: 121.5, altitude: 40, hold_time: 2, missionIndex,
+});
+
+test("planio: applyMapWaypoints insert+drag in one call writes correct items", () => {
+  const mission = [
+    mi(22, 24.0),                       // TAKEOFF idx0
+    mi(16, 24.1, { param2: 7 }),        // WP idx1 (param2 must survive drag)
+    mi(16, 24.2),                       // WP idx2
+    mi(20, 0),                          // RTL idx3
+  ];
+  const out = applyMapWaypoints(mission, [
+    wp("TAKEOFF", 24.0, 0),
+    wp("WAYPOINT", 24.05),              // NEW, inserted after takeoff
+    wp("WAYPOINT", 24.11, 1),           // drag idx1 (now at position 2)
+    wp("WAYPOINT", 24.22, 2),           // drag idx2 (now at position 3)
+    wp("RTL", 24.0, 3),
+  ]);
+  assert.equal(out.length, 5);
+  assert.deepEqual(out.map((i) => i.command), [22, 16, 16, 16, 20]);
+  assert.deepEqual(out.map((i) => i.lat), [24.0, 24.05, 24.11, 24.22, 24.0],
+    "inserted item keeps its lat; dragged items land on themselves, not neighbours");
+  assert.equal(out[2].param2, 7, "drag preserves param2-4/frame of the original item");
+  assert.equal(out[1].frame, 3);
+  assert.equal(out[1].param1, 2, "new item hold_time -> param1");
+  // Input untouched.
+  assert.equal(mission.length, 4);
+  assert.equal(mission[1].lat, 24.1);
+});
+
+test("planio: applyMapWaypoints new point before trailing RTL, multiple inserts", () => {
+  const mission = [mi(22, 24.0), mi(16, 24.1), mi(20, 0)];
+  const out = applyMapWaypoints(mission, [
+    wp("TAKEOFF", 24.0, 0),
+    wp("WAYPOINT", 24.1, 1),
+    wp("WAYPOINT", 24.15),              // NEW
+    wp("WAYPOINT", 24.18),              // NEW again
+    wp("RTL", 24.0, 2),                 // RTL dragged after two inserts
+  ]);
+  assert.deepEqual(out.map((i) => i.command), [22, 16, 16, 16, 20],
+    "new points insert before the trailing RTL, RTL stays last");
+  assert.deepEqual(out.map((i) => i.lat), [24.0, 24.1, 24.15, 24.18, 24.0]);
+  // Insert as the very first entry (no preceding existing item) + drag.
+  const head = applyMapWaypoints(mission, [wp("WAYPOINT", 23.9), wp("WAYPOINT", 24.12, 1)]);
+  assert.deepEqual(head.map((i) => i.lat), [23.9, 24.0, 24.12, 0]);
 });

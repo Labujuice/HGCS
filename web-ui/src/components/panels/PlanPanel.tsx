@@ -43,6 +43,26 @@ export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyP
   }, [plan.mission]);
 
   const setMission = (mission: MissionItem[]) => api.setPlan({ ...plan, mission });
+
+  // Keep selectedWp attached to the same item across reorder/delete so the
+  // detail editor never silently switches to a neighbour or goes stale.
+  const moveItemUp = (i: number) => {
+    if (i <= 0) return;
+    setMission(plan.mission.map((x, j) => j === i - 1 ? plan.mission[i] : j === i ? plan.mission[i - 1] : x));
+    if (selectedWp === i) setSelectedWp(i - 1); // moved item carries selection up
+    else if (selectedWp === i - 1) setSelectedWp(i); // swapped-down item too
+  };
+  const deleteItem = (i: number) => {
+    const next = plan.mission.filter((_, j) => j !== i);
+    setMission(next);
+    if (selectedWp == null) return;
+    if (selectedWp === i) {
+      // Select the item that slid into this slot (or the new last item).
+      setSelectedWp(next.length === 0 ? null : Math.min(i, next.length - 1));
+    } else if (selectedWp > i) {
+      setSelectedWp(selectedWp - 1);
+    }
+  };
   const updateItem = (i: number, patch: Partial<MissionItem>) =>
     setMission(plan.mission.map((it, j) => (j === i ? { ...it, ...patch } : it)));
 
@@ -99,24 +119,33 @@ export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyP
       const res = await fetch(url);
       if (!res.ok) throw new Error(`elevation HTTP ${res.status}`);
       const elev = parseElevationResponse(await res.json());
-      // Waypoint alt is relative to home (frame 3); terrain elevation is
-      // AMSL. Convert via home AMSL = vehicle altMsl - altRel so clearance
-      // compares AMSL with AMSL, never AGL minus AMSL.
+      // Terrain elevation is AMSL. Waypoint alt depends on pt.frame:
+      // frame 0/5 (GLOBAL/GLOBAL_INT) alt is already AMSL, frame 3/6
+      // (GLOBAL_RELATIVE_ALT[_INT]) is relative to home and converts via
+      // home AMSL = vehicle altMsl - altRel. Clearance always compares
+      // AMSL with AMSL, never AGL minus AMSL, and AMSL-frame items must
+      // not get homeAmsl added a second time.
       const v = api.activeSysid != null ? api.vehicles[api.activeSysid] : undefined;
       const homeAmsl = v && (v.altMsl !== 0 || v.altRel !== 0)
         ? v.altMsl - v.altRel
         : (plan.home?.alt ?? null);
-      if (homeAmsl == null) {
-        setTerrain(pts.map((pt, i) => `#${i + 1} ground=${(elev[i] ?? 0).toFixed(0)}m AMSL wpAlt=${pt.alt.toFixed(0)}m rel-home clearance=unknown (no vehicle/home AMSL)`).join("\n"));
-        setStatus("Terrain fetched; connect a vehicle (or set home) for clearance");
-        return;
-      }
+      const isAmslFrame = (frame: number) => frame === 0 || frame === 5;
+      const wpAmslOf = (pt: MissionItem): number | null =>
+        isAmslFrame(pt.frame) ? pt.alt : homeAmsl == null ? null : homeAmsl + pt.alt;
       setTerrain(pts.map((pt, i) => {
         const groundAmsl = elev[i] ?? 0;
-        const wpAmsl = homeAmsl + pt.alt;
-        return `#${i + 1} ground=${groundAmsl.toFixed(0)}m AMSL wp=${wpAmsl.toFixed(0)}m AMSL (${pt.alt.toFixed(0)}m rel) clearance=${(wpAmsl - groundAmsl).toFixed(0)}m`;
+        const wpAmsl = wpAmslOf(pt);
+        if (wpAmsl == null) {
+          return `#${i + 1} ground=${groundAmsl.toFixed(0)}m AMSL wpAlt=${pt.alt.toFixed(0)}m rel-home clearance=unknown (no vehicle/home AMSL)`;
+        }
+        const altNote = isAmslFrame(pt.frame) ? "AMSL frame" : `${pt.alt.toFixed(0)}m rel`;
+        return `#${i + 1} ground=${groundAmsl.toFixed(0)}m AMSL wp=${wpAmsl.toFixed(0)}m AMSL (${altNote}) clearance=${(wpAmsl - groundAmsl).toFixed(0)}m`;
       }).join("\n"));
-      setStatus(`Terrain profile fetched (Open-Meteo elevation, home AMSL ${homeAmsl.toFixed(0)}m)`);
+      if (homeAmsl == null && pts.some((pt) => !isAmslFrame(pt.frame))) {
+        setStatus("Terrain fetched; connect a vehicle (or set home) for relative-alt clearance");
+      } else {
+        setStatus(`Terrain profile fetched (Open-Meteo elevation${homeAmsl == null ? "" : `, home AMSL ${homeAmsl.toFixed(0)}m`})`);
+      }
     } catch (e: any) { setStatus(`Terrain fetch failed (offline?): ${e.message}`); }
   };
 
@@ -138,7 +167,7 @@ export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyP
           <button className="hgcs-btn small" onClick={sample}>Sample mission</button>
           <button className="hgcs-btn small" onClick={() => { localStorage.setItem("hgcs-plan", exportPlan(plan)); setStatus("Saved locally"); }}>Save local</button>
           <button className="hgcs-btn small" onClick={() => { const t = localStorage.getItem("hgcs-plan"); if (t) { api.setPlan(importPlan(t)); setStatus("Loaded local plan"); } }}>Load local</button>
-          <button className="hgcs-btn small" onClick={() => setMission([])}>Clear editor</button>
+          <button className="hgcs-btn small" onClick={() => { setMission([]); setSelectedWp(null); }}>Clear editor</button>
         </div>
         <div>Mission: {stats.count} items · {formatDistance(stats.distanceM, api.settings.units)} · ETA {(stats.etaSec / 60).toFixed(1)} min @10m/s</div>
         {status && <div className="hgcs-notice">{status}</div>}
@@ -162,8 +191,8 @@ export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyP
                   <td><input className="hgcs-input" style={{ width: 56 }} type="number" value={it.alt} onChange={(e) => updateItem(i, { alt: +e.target.value })} /></td>
                   <td><input className="hgcs-input" style={{ width: 48 }} type="number" value={it.param1} onChange={(e) => updateItem(i, { param1: +e.target.value })} /></td>
                   <td>
-                    <button className="hgcs-btn small" onClick={(e) => { e.stopPropagation(); if (i > 0) setMission(plan.mission.map((x, j) => j === i - 1 ? plan.mission[i] : j === i ? plan.mission[i - 1] : x)); }}>↑</button>
-                    <button className="hgcs-btn small" onClick={(e) => { e.stopPropagation(); setMission(plan.mission.filter((_, j) => j !== i)); }}>✕</button>
+                    <button className="hgcs-btn small" onClick={(e) => { e.stopPropagation(); moveItemUp(i); }}>↑</button>
+                    <button className="hgcs-btn small" onClick={(e) => { e.stopPropagation(); deleteItem(i); }}>✕</button>
                   </td>
                 </tr>
               ))}

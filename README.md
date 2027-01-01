@@ -29,8 +29,8 @@ HGCS 現在是**全前端**地面站: MAVLink 解析/組包、任務/參數協�
   [docs/ISSUE-qgc-parity.md](docs/ISSUE-qgc-parity.md)。
 
 里程碑截圖 (Fly/Plan/Analyze/Setup/Settings/FW/影片/PWA) 因 PNG 未隨 PR 上傳,
-改以 HTML 報告另行交付, 不在此引用會破圖的相對連結; 本機 repo 的
-`docs/reports/` 目錄內有截圖檔與里程碑報告可直接開啟。
+改以 HTML 報告另行交付, 不在此引用會破圖的相對連結; repo 內的
+`docs/reports/` 僅含 `.md` 報告 (里程碑報告與 `pr9-fix-report.md`), 無截圖檔。
 
 ### 環境需求
 
@@ -44,9 +44,11 @@ HGCS 現在是**全前端**地面站: MAVLink 解析/組包、任務/參數協�
 ### 開發備註 (誠實記錄, PR#9 review P2)
 
 - Bundle: `vite.config.ts` 以 manualChunks 拆出 react/leaflet/hls;
-  app chunk 約 209 kB, 但 **hls chunk 本身約 580 kB (gzip 181 kB) 仍超過
-  Vite 500 kB 警告線**。徹底解法是 FlyPanel 對 hls.js 改 dynamic import
-  懶載入 (src 變更, 待處理), 不是調高 chunkSizeWarningLimit 藏警告。
+  app chunk 約 209 kB。FlyPanel 已改為 dynamic import 懶載入 hls.js
+  (`import("hls.js")`, 僅在使用者實際播放 HLS 時才載入), hls chunk
+  不進初始 bundle; 但 **hls chunk 本身約 580 kB (gzip 181 kB) 仍超過
+  Vite 500 kB 警告線** (警告針對該 chunk 大小, 非初始載入量),
+  未以調高 chunkSizeWarningLimit 藏警告。
 - `npm audit`: review 時 `npm ci` 報 19 個漏洞 (含 2 critical, 6 high)。
   本 sandbox 的 registry policy 擋 audit endpoint (`policy_denied`),
   無法在此重驗數字; 未擅自 major upgrade 破壞相依, 需在一般網路環境

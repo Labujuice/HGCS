@@ -17,7 +17,7 @@ import { WebSerialTransport, createMemoryPair, isWebSerialSupported } from "./ma
 import { MockVehicle } from "./mavlink/mockVehicle";
 import { messageName, MavlinkParser } from "./mavlink/codec";
 import { PX4_MODES, decodePx4CustomMode, encodePx4CustomMode, lookupApmMode, modeName } from "./mavlink/modes";
-import { emptyPlan, fencePolygonCommand, fenceCircleCommand } from "./features/planio";
+import { emptyPlan, fencePolygonCommand, fenceCircleCommand, applyMapWaypoints } from "./features/planio";
 import type { PlanData, MissionItem } from "./features/planio";
 import { loadSettings, saveSettings } from "./features/settings";
 import type { AppSettings } from "./features/settings";
@@ -47,19 +47,6 @@ const ACK_RESULT: Record<number, string> = {
   0: "ACCEPTED", 1: "TEMPORARILY_REJECTED", 2: "DENIED", 3: "UNSUPPORTED",
   4: "FAILED", 5: "IN_PROGRESS", 6: "CANCELLED",
 };
-
-// MAVLink FTP opcodes (FILE_TRANSFER_PROTOCOL payload).
-const FTP = { TERMINATE: 1, LIST: 3, OPEN_RO: 4, READ: 5, ACK: 128, NAK: 129 } as const;
-const FTP_ERROR: Record<number, string> = {
-  1: "Fail", 2: "FailErrno", 3: "InvalidDataSize", 4: "InvalidSession",
-  5: "NoSessionsAvailable", 6: "EOF", 7: "UnknownCommand", 8: "FailFileExists",
-  9: "FailFileProtected", 10: "FileNotFound",
-};
-interface FtpWaiter {
-  sysid: number; reqOpcode: number;
-  resolve: (r: { opcode: number; session: number; offset: number; data: Uint8Array }) => void;
-  reject: (e: Error) => void; timer: any;
-}
 
 function defaultVehicle(sysid: number, linkName: string): VehicleView {
   return {
@@ -128,8 +115,6 @@ export default function App() {
   const tlogRef = useRef<{ on: boolean; chunks: Uint8Array[] }>({ on: false, chunks: [] });
   const logDownloadRef = useRef<{ sysid: number; resolve?: (b: Uint8Array) => void; data: Map<number, Uint8Array>; size: number; id: number } | null>(null);
   const logListRef = useRef<{ sysid: number; resolve?: (l: LogEntryView[]) => void; entries: LogEntryView[] } | null>(null);
-  const ftpWaiterRef = useRef<FtpWaiter | null>(null);
-  const ftpSeqRef = useRef(0);
   const nshSysidRef = useRef<number | null>(null);
   const followWatchRef = useRef<number | null>(null);
   const linkSeq = useRef(0);
@@ -209,13 +194,15 @@ export default function App() {
     const now = Date.now();
     const sysid = msg.sysid;
     const compid = msg.compid ?? 1;
+    const isAutopilot = compid === 0 || compid === 1;
     if (!isReplay) {
       link.rx++; link.lastRxMs = now; link.rateWindow.push(now);
       if (link.rateWindow.length > 2000) link.rateWindow = link.rateWindow.slice(-1000);
-      if (msg.msgid === 0) { link.lastHeartbeatMs = now; link.reconnectAttempts = 0; }
+      // Watchdog/reconnect reset only on the autopilot's own heartbeat:
+      // camera/gimbal components (compid 100/154) must not mask a dead FC.
+      if (msg.msgid === 0 && isAutopilot) { link.lastHeartbeatMs = now; link.reconnectAttempts = 0; }
     }
     const f = msg.fields ?? {};
-    const isAutopilot = compid === 0 || compid === 1;
 
     if (!isReplay) {
       // Discovery only from an autopilot HEARTBEAT (camera/gimbal/GCS
@@ -280,24 +267,6 @@ export default function App() {
           const out = new Uint8Array(logDownloadRef.current.size);
           for (const [ofs, chunk] of logDownloadRef.current.data) out.set(chunk.subarray(0, Math.max(0, out.length - ofs)), ofs);
           logDownloadRef.current.resolve?.(out); logDownloadRef.current = null;
-        }
-      }
-      if (msg.msgid === 110 && ftpWaiterRef.current && sysid === ftpWaiterRef.current.sysid) { // FILE_TRANSFER_PROTOCOL
-        const payload: number[] = Array.isArray(f.payload) ? f.payload : [];
-        // payload: seq(2 LE) session(1) opcode(1) size(1) req_opcode(1) burst(1) pad(1) offset(4 LE) data...
-        const opcode = payload[3], size = payload[4] ?? 0, reqOpcode = payload[5];
-        const offset = (payload[8] ?? 0) | ((payload[9] ?? 0) << 8) | ((payload[10] ?? 0) << 16) | ((payload[11] ?? 0) << 24);
-        const data = new Uint8Array(payload.slice(12, 12 + size));
-        const waiter = ftpWaiterRef.current;
-        if (opcode === FTP.ACK && (reqOpcode === waiter.reqOpcode || reqOpcode === 0)) {
-          ftpWaiterRef.current = null; clearTimeout(waiter.timer);
-          waiter.resolve({ opcode, session: payload[2] ?? 0, offset, data });
-        } else if (opcode === FTP.NAK) {
-          ftpWaiterRef.current = null; clearTimeout(waiter.timer);
-          const code = data[0] ?? 1;
-          waiter.reject(Object.assign(
-            new Error(`MAVFTP NAK: ${FTP_ERROR[code] ?? `error ${code}`}${code === 2 && data[1] != null ? ` (errno ${data[1]})` : ""}`),
-            { ftpErrorCode: code }));
         }
       }
       // Duplicate-sysid link: never let it overwrite the owning link's vehicle.
@@ -554,87 +523,24 @@ export default function App() {
     try { await fn(); } catch (e) { say(`⚠ ${label} failed: ${errText(e)}`); }
   }, [say]);
 
-  // ── MAVFTP ────────────────────────────────────────────────────────
-  const ftpRequest = useCallback((link: LinkRuntime, sysid: number, opcode: number,
-    offset: number, data: Uint8Array, session = 0): Promise<{ session: number; offset: number; data: Uint8Array }> => {
-    if (ftpWaiterRef.current) return Promise.reject(new Error("MAVFTP busy (another request in flight)"));
-    const payload = new Array(251).fill(0);
-    const seq = ftpSeqRef.current = (ftpSeqRef.current + 1) & 0xffff;
-    payload[0] = seq & 0xff; payload[1] = (seq >> 8) & 0xff;
-    payload[2] = session; payload[3] = opcode; payload[4] = data.length;
-    payload[8] = offset & 0xff; payload[9] = (offset >> 8) & 0xff;
-    payload[10] = (offset >> 16) & 0xff; payload[11] = (offset >> 24) & 0xff;
-    data.forEach((b, i) => { payload[12 + i] = b; });
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (ftpWaiterRef.current?.timer === timer) ftpWaiterRef.current = null;
-        reject(new Error("MAVFTP timeout (vehicle may not support FTP)"));
-      }, 6000);
-      ftpWaiterRef.current = { sysid, reqOpcode: opcode, resolve, reject, timer };
-      try {
-        link.client.sendMessage(110, { target_network: 0, target_system: sysid, target_component: 1, payload });
-      } catch (e) {
-        clearTimeout(timer); ftpWaiterRef.current = null; reject(e as Error);
-      }
-    });
-  }, []);
-
+  // ── MAVFTP (protocol.ts MavlinkClient: pagination, NAK, empty-file and
+  // no-progress guards live there; App only formats entries for the UI) ──
   const mavftpListImpl = useCallback(async (path: string): Promise<string> => {
     const s = activeRef.current; if (s == null) throw new Error("No active vehicle");
     const link = linkFor(s); if (!link) throw new Error("No link");
-    const pathBytes = new TextEncoder().encode(path);
-    // ListDirectory entries are NUL-separated ("F<name>\t<size>" / "D<name>");
-    // page with offset until a short page or NAK EOF.
-    const entries: string[] = [];
-    let offset = 0;
-    for (let page = 0; page < 64; page++) {
-      let data: Uint8Array;
-      try {
-        data = (await ftpRequest(link, s, FTP.LIST, offset, pathBytes)).data;
-      } catch (e: any) {
-        if (e?.ftpErrorCode === 6 && entries.length) break; // EOF after some entries
-        throw e;
-      }
-      const text = new TextDecoder().decode(data);
-      const parts = text.split("\0").filter((x) => x.length > 0);
-      entries.push(...parts);
-      offset += parts.length;
-      if (data.length < 239 || parts.length === 0) break;
-    }
-    return entries.length ? entries.join("\n") : "(empty directory)";
-  }, [linkFor, ftpRequest]);
+    const entries = await link.client.ftpListDirectory(s, path);
+    if (!entries.length) return "(empty directory)";
+    return entries.map((e: { type: string; name: string; size?: number }) =>
+      e.type === "directory" ? `D${e.name}`
+        : e.type === "file" ? `F${e.name}${e.size != null ? `\t${e.size}` : ""}`
+        : `S${e.name}`).join("\n");
+  }, [linkFor]);
 
   const mavftpDownloadImpl = useCallback(async (path: string): Promise<Uint8Array> => {
     const s = activeRef.current; if (s == null) throw new Error("No active vehicle");
     const link = linkFor(s); if (!link) throw new Error("No link");
-    const open = await ftpRequest(link, s, FTP.OPEN_RO, 0, new TextEncoder().encode(path));
-    const session = open.session;
-    const fileSize = open.data.length >= 4
-      ? (open.data[0] | (open.data[1] << 8) | (open.data[2] << 16) | (open.data[3] << 24)) >>> 0
-      : 0;
-    const chunks = new Map<number, Uint8Array>();
-    let received = 0;
-    try {
-      while (fileSize === 0 || received < fileSize) {
-        let r: { offset: number; data: Uint8Array };
-        try {
-          r = await ftpRequest(link, s, FTP.READ, received, new Uint8Array(0), session);
-        } catch (e: any) {
-          if (e?.ftpErrorCode === 6) break; // EOF
-          throw e;
-        }
-        if (r.data.length === 0) break;
-        chunks.set(r.offset, r.data);
-        received = Math.max(received, r.offset + r.data.length);
-        if (fileSize > 0 && received >= fileSize) break;
-      }
-    } finally {
-      try { await ftpRequest(link, s, FTP.TERMINATE, 0, new Uint8Array(0), session); } catch { /* best effort */ }
-    }
-    const out = new Uint8Array(fileSize > 0 ? fileSize : received);
-    for (const [ofs, chunk] of chunks) out.set(chunk.subarray(0, Math.max(0, out.length - ofs)), ofs);
-    return out;
-  }, [linkFor, ftpRequest]);
+    return link.client.ftpDownloadFile(s, path);
+  }, [linkFor]);
 
   // ── tlog replay (isolated from live vehicles, interval-fed) ──────
   const replayLinkRef = useRef<LinkRuntime>({
@@ -783,15 +689,15 @@ export default function App() {
       });
       say(`Go To ${lat.toFixed(5)},${lon.toFixed(5)} @${alt}m sent`);
     },
-    orbit: async (lat, lon, radius, speed, yawBehavior) => {
+    orbit: async (lat, lon, radius, speed, yawBehavior, alt) => {
       const s = activeRef.current; if (s == null) return;
       const link = linkFor(s); if (!link) return;
       await link.client.sendMessage(75, {
         target_system: s, target_component: 1, frame: 6, command: MAV_CMD.DO_ORBIT,
         current: 0, autocontinue: 0, param1: radius, param2: speed, param3: yawBehavior, param4: 0,
-        x: Math.round(lat * 1e7), y: Math.round(lon * 1e7), z: vehiclesRef.current[s]?.altRel ?? 30,
+        x: Math.round(lat * 1e7), y: Math.round(lon * 1e7), z: alt ?? vehiclesRef.current[s]?.altRel ?? 30,
       });
-      say(`Orbit r=${radius}m v=${speed}m/s sent`);
+      say(`Orbit r=${radius}m v=${speed}m/s @${alt ?? vehiclesRef.current[s]?.altRel ?? 30}m sent`);
     },
     setRoi: (lat, lon, alt) => guard("Set ROI", async () => {
       const s = activeRef.current; if (s == null) throw new Error("No active vehicle");
@@ -1064,34 +970,12 @@ export default function App() {
   }), [plan.mission, geoIndices, vehicles, activeSysid]);
 
   const onMapWaypoints = useCallback((wps: Waypoint[]) => {
-    const cmdMap: Record<string, number> = { TAKEOFF: 22, WAYPOINT: 16, LAND: 21, RTL: 20, LOITER: 19 };
     const p = planRef.current;
-    // Update existing mission items in place (dragging a waypoint must not
-    // wipe param2-4/frame or move DO_* items); only genuinely new map
-    // waypoints are inserted, after the preceding existing item.
-    const mission = [...p.mission];
-    let insertAfter = -1;
-    for (const w of wps) {
-      if (w.missionIndex != null && mission[w.missionIndex]) {
-        const orig = mission[w.missionIndex];
-        mission[w.missionIndex] = {
-          ...orig, lat: w.latitude, lon: w.longitude, alt: w.altitude,
-          param1: w.hold_time ?? orig.param1,
-        };
-        insertAfter = w.missionIndex;
-      } else {
-        const item = {
-          command: cmdMap[w.command], frame: 3, lat: w.latitude, lon: w.longitude,
-          alt: w.altitude, param1: w.hold_time ?? 0, param2: 0, param3: 0, param4: 0,
-        } as MissionItem;
-        // Insert before a trailing RTL if that is what follows.
-        let at = insertAfter + 1;
-        if (at < mission.length && mission[at].command === 20 && w.command !== "RTL") at = Math.max(insertAfter + 1, at);
-        mission.splice(at, 0, item);
-        insertAfter = at;
-      }
-    }
-    setPlan({ ...p, mission });
+    // Pure helper (planio.applyMapWaypoints): existing items update in
+    // place by identity, new map waypoints insert after the preceding
+    // existing item — inserts in the same call must not shift the
+    // missionIndex of later dragged items onto the wrong mission item.
+    setPlan({ ...p, mission: applyMapWaypoints(p.mission, wps) });
   }, [setPlan]);
 
   const surveyGrid = useMemo(() => {
@@ -1118,7 +1002,7 @@ export default function App() {
   const onGuided = useCallback((action: "go_to" | "orbit" | "roi", lat: number, lon: number) => {
     const g = (window as any).__hgcsGuided ?? guidedRef.current;
     if (action === "go_to") api.goTo(lat, lon, g.alt ?? 30);
-    else if (action === "orbit") api.orbit(lat, lon, g.radius ?? 30, g.speed ?? 5, 0);
+    else if (action === "orbit") api.orbit(lat, lon, g.radius ?? 30, g.speed ?? 5, 0, g.alt ?? 30);
     else api.setRoi(lat, lon, 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [vehicles, activeSysid]);

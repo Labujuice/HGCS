@@ -86,7 +86,7 @@ export interface HGCSApi {
   kill(): Promise<void>;
   setMode(modeName: string): Promise<void>;
   goTo(lat: number, lon: number, alt: number): Promise<void>;
-  orbit(lat: number, lon: number, radius: number, speed: number, yawBehavior: number): Promise<void>;
+  orbit(lat: number, lon: number, radius: number, speed: number, yawBehavior: number, alt?: number): Promise<void>;
   setRoi(lat: number, lon: number, alt: number): Promise<void>;
   clearRoi(): Promise<void>;
   changeSpeed(speed: number): Promise<void>;

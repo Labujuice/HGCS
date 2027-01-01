@@ -126,6 +126,8 @@ export class MockVehicle {
   private manual = { x: 0, y: 0, z: 0, r: 0 };
   private streamRates = new Map<number, number>();
   private ftpSeq = 0;
+  private ftpSessions = new Map<number, { path: string; size: number }>();
+  private ftpNextSession = 1;
 
   constructor(transport: Transport, options: MockVehicleOptions = {}) {
     this.transport = transport;
@@ -1288,24 +1290,38 @@ export class MockVehicle {
   }
 
   // ---- MAVLink FTP (basic) ---------------------------------------------------
+  // Virtual file table matching the ListDirectory entries below, so
+  // OpenFileRO/ReadFile behave like a real server: unknown paths Nak
+  // FileNotFound (10), /empty is a genuine 0-byte file, sessions are
+  // server-allocated and ReadFile on an unknown session Naks (4).
+  // File content is the byte pattern (offset + i) & 0xff.
   private handleFtp(f: MavFields): void {
     const payload = Array.isArray(f.payload) ? [...f.payload] : [];
     while (payload.length < 251) payload.push(0);
     const session = payload[2];
     const opcode = payload[3];
     const size = payload[4];
-    const offset = payload[8] | (payload[9] << 8) | (payload[10] << 16) | (payload[11] << 24);
+    const offset = (payload[8] | (payload[9] << 8) | (payload[10] << 16) | (payload[11] << 24)) >>> 0;
     const reqData = payload.slice(12, 12 + size);
     // Path is NUL-terminated within the data field; stop at the first NUL
     // (filtering NULs out would glue separate strings together).
     const nul = reqData.indexOf(0);
-    const reqPath = String.fromCharCode(...(nul >= 0 ? reqData.slice(0, nul) : reqData));
+    const rawPath = String.fromCharCode(...(nul >= 0 ? reqData.slice(0, nul) : reqData));
+    const reqPath = (rawPath.startsWith('/') ? rawPath : `/${rawPath}`).replace(/\/+$/, '') || '/';
 
-    const reply = (op: number, data: number[]): void => {
+    const FILES: Record<string, number> = {
+      '/parameters.bson': 4096,
+      '/dataman': 8192,
+      '/empty': 0,
+      '/log/2026-12-31_1.ulg': 184320,
+      '/log/2026-12-31_2.ulg': 96256,
+    };
+
+    const reply = (op: number, data: number[], replySession = session): void => {
       const out = new Array<number>(251).fill(0);
       this.ftpSeq = (this.ftpSeq + 1) & 0xffff;
       out[0] = this.ftpSeq & 0xff; out[1] = (this.ftpSeq >> 8) & 0xff;
-      out[2] = session; out[3] = op; out[4] = Math.min(data.length, 239);
+      out[2] = replySession; out[3] = op; out[4] = Math.min(data.length, 239);
       out[5] = opcode; // req_opcode
       out[8] = offset & 0xff; out[9] = (offset >> 8) & 0xff;
       out[10] = (offset >> 16) & 0xff; out[11] = (offset >> 24) & 0xff;
@@ -1319,27 +1335,44 @@ export class MockVehicle {
 
     switch (opcode) {
       case 1: // TerminateSession
+        this.ftpSessions.delete(session);
+        reply(128, []);
+        return;
       case 2: // ResetSessions
+        this.ftpSessions.clear();
         reply(128, []);
         return;
       case 3: { // ListDirectory (offset = entries already sent)
-        const all = reqPath.includes('log')
-          ? ['F2026-12-31_1.ulg\t184320', 'F2026-12-31_2.ulg\t96256']
-          : ['Dlog', 'Fparameters.bson\t4096', 'Fdataman\t8192'];
+        const all = reqPath === '/'
+          ? ['Dlog', 'Fparameters.bson\t4096', 'Fdataman\t8192', 'Fempty\t0']
+          : reqPath === '/log'
+            ? ['F2026-12-31_1.ulg\t184320', 'F2026-12-31_2.ulg\t96256']
+            : null;
+        if (!all) { nak(10); return; } // FileNotFound
         if (offset >= all.length) { nak(6); return; } // EOF: no more entries
         ackText(all.slice(offset).map((e) => `${e}\0`).join(''));
         return;
       }
-      case 4: { // OpenFileRO -> ack with file size (uint32 LE)
-        const fileSize = 184320;
-        reply(128, [fileSize & 0xff, (fileSize >> 8) & 0xff, (fileSize >> 16) & 0xff, (fileSize >> 24) & 0xff]);
+      case 4: { // OpenFileRO -> ack with file size (uint32 LE) + new session
+        const fileSize = FILES[reqPath];
+        if (fileSize === undefined) { nak(10); return; } // FileNotFound
+        let id = 0;
+        for (let tries = 0; tries < 255; tries++) {
+          const cand = this.ftpNextSession;
+          this.ftpNextSession = (this.ftpNextSession % 255) + 1;
+          if (!this.ftpSessions.has(cand)) { id = cand; break; }
+        }
+        if (!id) { nak(5); return; } // NoSessionsAvailable
+        this.ftpSessions.set(id, { path: reqPath, size: fileSize });
+        reply(128, [fileSize & 0xff, (fileSize >> 8) & 0xff, (fileSize >> 16) & 0xff, (fileSize >> 24) & 0xff], id);
         return;
       }
       case 5: // ReadFile
       case 15: { // BurstReadFile
-        const fileSize = 184320;
-        if (offset >= fileSize) { nak(6); return; } // EOF
-        const n = Math.min(239, fileSize - offset);
+        const open = this.ftpSessions.get(session);
+        if (!open) { nak(4); return; } // InvalidSession
+        if (offset >= open.size) { nak(6); return; } // EOF (incl. empty file)
+        const n = Math.min(239, open.size - offset);
         const chunk = Array.from({ length: n }, (_, i) => (offset + i) & 0xff);
         reply(128, chunk);
         return;

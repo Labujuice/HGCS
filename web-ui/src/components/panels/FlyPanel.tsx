@@ -28,6 +28,13 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
   const [joystickOn, setJoystickOn] = useState(false);
   const [gimbalPitch, setGimbalPitch] = useState(-45);
   const [gimbalYaw, setGimbalYaw] = useState(0);
+  // Numeric inputs: ignore NaN so a half-typed value never sends NaN to
+  // the vehicle (goto/orbit/speed/altitude/gimbal commands).
+  const numInput = (set: (n: number) => void) =>
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const n = +e.target.value;
+      if (!Number.isNaN(n)) set(n);
+    };
   const videoRef = useRef<HTMLVideoElement>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -146,12 +153,26 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
     : PX4_MODES.map((m) => ({ value: m.name, label: m.name }));
 
   const screenshot = () => {
-    const el = videoRef.current as any;
-    const img = document.querySelector<HTMLImageElement>("#hgcs-video-img");
+    // No playing video -> say so instead of silently downloading a black PNG.
+    const source: any = videoKind !== "mjpeg"
+      ? videoRef.current
+      : document.querySelector<HTMLImageElement>("#hgcs-video-img");
+    const ready = videoOn && source &&
+      (videoKind === "mjpeg" ? source.naturalWidth > 0 : source.videoWidth > 0);
+    if (!ready) {
+      setVideoError("No video frame to capture — start MJPEG/HLS/WebRTC playback first, then take the screenshot.");
+      return;
+    }
     const canvas = document.createElement("canvas");
     canvas.width = 640; canvas.height = 360;
     const ctx = canvas.getContext("2d")!;
-    try { ctx.drawImage(el && videoKind !== "mjpeg" ? el : img, 0, 0, 640, 360); } catch { ctx.fillStyle = "#111"; ctx.fillRect(0, 0, 640, 360); }
+    try {
+      ctx.drawImage(source, 0, 0, 640, 360);
+    } catch (e: any) {
+      setVideoError(`Screenshot failed: ${e?.message ?? e}`);
+      return;
+    }
+    setVideoError("");
     const a = document.createElement("a");
     a.href = canvas.toDataURL("image/png"); a.download = "hgcs-video.png"; a.click();
   };
@@ -224,7 +245,7 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
             </select>
           </label>
           <label className="hgcs-field">Takeoff alt (m)
-            <input type="number" value={takeoffAlt} onChange={(e) => setTakeoffAlt(+e.target.value)} />
+            <input type="number" value={takeoffAlt} onChange={numInput(setTakeoffAlt)} />
           </label>
         </div>
         <div className="hgcs-row">
@@ -246,11 +267,11 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
           </div>
         )}
         <div className="hgcs-grid">
-          <label className="hgcs-field">GoTo/Orbit alt<input type="number" value={gotoAlt} onChange={(e) => setGotoAlt(+e.target.value)} /></label>
-          <label className="hgcs-field">Orbit radius<input type="number" value={orbitRadius} onChange={(e) => setOrbitRadius(+e.target.value)} /></label>
-          <label className="hgcs-field">Orbit speed<input type="number" value={orbitSpeed} onChange={(e) => setOrbitSpeed(+e.target.value)} /></label>
-          <label className="hgcs-field">Speed m/s<input type="number" value={speed} onChange={(e) => setSpeed(+e.target.value)} /></label>
-          <label className="hgcs-field">Altitude m<input type="number" value={alt} onChange={(e) => setAlt(+e.target.value)} /></label>
+          <label className="hgcs-field">GoTo/Orbit alt<input type="number" value={gotoAlt} onChange={numInput(setGotoAlt)} /></label>
+          <label className="hgcs-field">Orbit radius<input type="number" value={orbitRadius} onChange={numInput(setOrbitRadius)} /></label>
+          <label className="hgcs-field">Orbit speed<input type="number" value={orbitSpeed} onChange={numInput(setOrbitSpeed)} /></label>
+          <label className="hgcs-field">Speed m/s<input type="number" value={speed} onChange={numInput(setSpeed)} /></label>
+          <label className="hgcs-field">Altitude m<input type="number" value={alt} onChange={numInput(setAlt)} /></label>
         </div>
         <div className="hgcs-row">
           <span>Double-click map: Go To / Orbit / ROI (uses values above)</span>
@@ -275,8 +296,8 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
           <button className="hgcs-btn small" onClick={() => setJoystickOn(!joystickOn)}>Joystick MANUAL_CONTROL: {joystickOn ? "ON" : "OFF"}</button>
         </div>
         <div className="hgcs-grid">
-          <label className="hgcs-field">Gimbal pitch<input type="number" value={gimbalPitch} onChange={(e) => setGimbalPitch(+e.target.value)} /></label>
-          <label className="hgcs-field">Gimbal yaw<input type="number" value={gimbalYaw} onChange={(e) => setGimbalYaw(+e.target.value)} /></label>
+          <label className="hgcs-field">Gimbal pitch<input type="number" value={gimbalPitch} onChange={numInput(setGimbalPitch)} /></label>
+          <label className="hgcs-field">Gimbal yaw<input type="number" value={gimbalYaw} onChange={numInput(setGimbalYaw)} /></label>
         </div>
         <button className="hgcs-btn small" disabled={!v} onClick={() => api.gimbal(gimbalPitch, gimbalYaw)}>Set gimbal</button>
       </div>

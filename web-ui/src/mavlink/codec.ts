@@ -200,13 +200,23 @@ export class MavlinkParser {
   private trackSeq(sysid: number, compid: number, seq: number): void {
     const key = `${sysid}:${compid}`;
     const last = this.lastSeqBySender.get(key);
-    this.lastSeqBySender.set(key, seq);
-    if (last === undefined) return; // first packet from this sender
+    if (last === undefined) { // first packet from this sender
+      this.lastSeqBySender.set(key, seq);
+      return;
+    }
     const gap = (seq - last - 1 + 256) % 256;
+    if (gap > 128) {
+      // Seq went backwards: out-of-order or duplicate packet on a lossy
+      // wireless link (e.g. 10 -> 12 -> 11), not a ~254-packet loss burst.
+      // Keep `last` at the highest seq seen so the next in-order packet
+      // is not miscounted either.
+      return;
+    }
     if (gap > 0) {
       this.stats.droppedPackets += gap;
       this.stats.seqGapEvents++;
     }
+    this.lastSeqBySender.set(key, seq);
   }
 
   push(data: Uint8Array): MavMessage[] {
