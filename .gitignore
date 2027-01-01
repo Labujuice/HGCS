@@ -10,3 +10,7 @@ __pycache__/
 .idea/
 .DS_Store
 *.swp
+
+# Node / build
+node_modules/
+dist/

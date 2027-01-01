@@ -4,9 +4,11 @@ interface PFDProps {
   roll: number;       // degrees
   pitch: number;      // degrees
   heading: number;    // degrees (0-360)
-  altitude: number;   // meters
-  airspeed: number;   // m/s
-  groundspeed: number;// m/s
+  altitude: number;   // display units (converted by caller per settings.units)
+  airspeed: number;   // display units
+  groundspeed: number;// display units
+  altUnit?: string;   // e.g. "m" / "ft"
+  speedUnit?: string; // e.g. "m/s" / "mph"
 }
 
 export const PFD: React.FC<PFDProps> = ({
@@ -15,13 +17,15 @@ export const PFD: React.FC<PFDProps> = ({
   heading,
   altitude,
   airspeed,
-  groundspeed
+  groundspeed,
+  altUnit = "m",
+  speedUnit = "m/s"
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Dragging state
-  const [position, setPosition] = useState({ x: window.innerWidth - 350, y: 52 });
+  const [position, setPosition] = useState({ x: window.innerWidth - 780, y: 52 });
   const [isDragging, setIsDragging] = useState(false);
   const dragStart = useRef({ x: 0, y: 0 });
   const posStart = useRef({ x: 0, y: 0 });
@@ -429,9 +433,9 @@ export const PFD: React.FC<PFDProps> = ({
     ctx.fillText(`ROLL: ${roll.toFixed(1)}°`, 22, height - 12);
     ctx.fillText(`PITCH: ${pitch.toFixed(1)}°`, cx - 35, height - 12);
     ctx.textAlign = "right";
-    ctx.fillText(`GND_SPD: ${groundspeed.toFixed(1)}m/s`, width - 22, height - 12);
+    ctx.fillText(`ALT: ${altitude.toFixed(1)}${altUnit}  GND_SPD: ${groundspeed.toFixed(1)}${speedUnit}`, width - 22, height - 12);
 
-  }, [roll, pitch, heading, altitude, airspeed, groundspeed]);
+  }, [roll, pitch, heading, altitude, airspeed, groundspeed, altUnit, speedUnit]);
 
   return (
     <div
