@@ -16,7 +16,8 @@ ArduPilot SITL ──────TCP 5760───┤
                                 ▼
                         hgcs_bridge.py
                                 │
-              Linux/macOS: PTY pair → /tmp/ttyACM_HGCS (symlink)
+              Linux/macOS: PTY pair → /tmp/ttyACM_HGCS (symlink，未實測
+                           Chrome 能否列舉，見下方 ⚠️)
               Windows:     com0com 虛擬 COM pair 一端 (COM10)
                                 │  Web Serial（瀏覽器選 link 或另一端 COM11）
                                 ▼
@@ -64,6 +65,37 @@ JSON API（界面就是用這組 API，也可自己 script 呼叫）：
 
 錯誤回 `400 {"ok": false, "error": "..."}`，未知路徑回 404 JSON。
 
+**CSRF 防護（重要）**：綁 `127.0.0.1` 不足以防 drive-by——你瀏覽的任何
+惡意網頁都能用 CORS simple request（`text/plain`、免 preflight）盲打
+`http://127.0.0.1:8765/api/start` 啟停 bridge、在任意可寫路徑建 symlink。
+所以 `POST /api/start` / `/api/stop` 有三道檢查，任一不過就拒絕且
+**不啟動/不停止**：
+
+- `Origin` / `Referer` 若存在，必須是 bridge 自己的 loopback 同源
+  （`localhost` / `127.0.0.1` / `::1` 且 port 與 web 界面相同），
+  否則 `403`（含 `Origin: null`、其他 localhost port）。
+- `Sec-Fetch-Site` 若存在，必須是 `same-origin` 或 `none`，否則 `403`。
+- `Content-Type` 必須是 `application/json`，否則 `415`。跨源網頁送不出
+  這個 content type 而不觸發 CORS preflight，本 server 永遠不核准
+  preflight，所以 simple request 這條路被堵死。
+
+本機 CLI / curl 不送 `Origin`，可以正常呼叫，但仍必須送 JSON：
+
+```sh
+curl -H 'Content-Type: application/json' \
+  -d '{"kind":"udp-listen","host":"127.0.0.1","port":14540}' \
+  http://127.0.0.1:8765/api/start
+curl -H 'Content-Type: application/json' -d '{}' \
+  http://127.0.0.1:8765/api/stop
+```
+
+欄位型別嚴格驗證：`port: null`（web UI port 框清空時會送出）、
+`port: "abc"`、負數/超範圍 port、`host: 123`、`reconnect: "yes"` 等
+一律回 `400` JSON，不會讓 handler 斷線。布林欄位只接受 JSON
+`true`/`false` 或字串 `"true"`/`"false"`（`"false"` 不會被
+Python 的 `bool("false") == True` 誤判成啟用）。`Content-Length`
+負數/非數字回 `400`、超過 64 KiB 回 `413`。
+
 ## CLI（headless）
 
 ```sh
@@ -91,6 +123,10 @@ python hgcs_bridge.py --udp-listen 14540 --virtual-com COM10
 # Windows：真實 COM3 數傳 + com0com 虛擬 COM
 python hgcs_bridge.py --tty COM3 --baud 57600 --virtual-com COM10
 ```
+
+IPv6 字面位址用中括號：`--tcp-connect [::1]:5760`、
+`--udp-listen [::1]:14540`（UDP/TCP connect/listen 都依位址族選
+AF_INET6/AF_INET；主機名稱同時解析出 v4/v6 時優先 v4，維持舊行為）。
 
 `--help` 有完整選項。Ctrl-C（或 SIGTERM）停止並移除 symlink / 釋放 COM。
 
@@ -135,22 +171,39 @@ baud/8N1）/ `SetCommTimeouts` / `CloseHandle`）開 COM port，
    確認 log 印出虛擬裝置路徑 / COM。
 2. 用 Chrome / Edge 開 HGCS 網頁（Web Serial 需要 https 或 `localhost`）。
 3. 按 Connect，在裝置選擇器選虛擬裝置
-   （Linux/macOS：`/tmp/ttyACM_HGCS` 指向的 PTY；Windows：COM11）。
+   （Windows：COM11；Linux/macOS：先看下方 ⚠️——`/tmp/ttyACM_HGCS`
+   symlink 未實測且很可能列舉不到）。
 4. 之後網頁 reload / 斷線重連都不用重啟 bridge：虛擬裝置在 bridge
    執行期間一直存在。
 
-> ⚠️ 未實機驗證：Chrome 的 Web Serial 裝置列舉在 Linux 上通常掃
-> `/dev/ttyACM*`、`/dev/ttyUSB*` 等路徑，`/tmp` 底下的 symlink
-> **不一定會出現在選擇器**。如果選不到，試著把 link 建到 `/dev` 底下
-> （需要 root 或 udev rule）：
+> ⚠️ **未實測、且很可能選不到**：`/tmp/ttyACM_HGCS` 這個 symlink
+> **從未在 Chrome Web Serial 上實測過**。Linux Chromium 的序列裝置
+> 列舉走 udev，只認 `/dev` 底下被 udev 標記的 tty 裝置
+> （`/dev/ttyACM*`、`/dev/ttyUSB*` 等），**不會掃 `/tmp`**；把
+> symlink 命名成 `ttyACM_...` 也不會讓它變成 udev tty。所以預期
+> 它**不會出現在 Web Serial 選擇器**，這是目前已知的主要未解問題，
+> 不是「應該可以」。macOS 上 PTY 是 `/dev/ttysNNN`，Chrome 是否
+> 列舉同樣未實測。
 >
-> ```sh
-> sudo python3 bridge/hgcs_bridge.py --udp-listen 14540 --link /dev/ttyACM_HGCS
-> ```
+> 替代路徑（都還需要真實 Chrome 驗證）：
 >
-> 或用 udev rule 讓一般使用者能在 `/dev` 建 link。macOS 上 PTY 是
-> `/dev/ttysNNN`，Chrome 是否列舉同樣需要實機確認。這點需要在真實
-> Chrome 上驗證後再定案預設路徑。
+> 1. **link 建到 `/dev` 底下**（需要 root，或 udev rule 授權一般
+>    使用者在 `/dev` 建 link）：
+>    ```sh
+>    sudo python3 bridge/hgcs_bridge.py --udp-listen 14540 --link /dev/ttyACM_HGCS
+>    ```
+>    注意：即使在 `/dev`，它仍是 symlink 而非 udev 登錄的裝置，
+>    Chromium 是否列舉仍未實測。
+> 2. **直接用 PTY slave 路徑**：bridge log / `/api/status` 的
+>    `slave_path` 是真正的 PTY（如 `/dev/pts/3`）。若選擇器列得出
+>    它就直接選它；`/dev/pts/*` 同樣不是 udev tty，可能也列不到。
+> 3. **socat 建 link 到 `/dev`**（一樣需要 `/dev` 寫入權限/root）：
+>    ```sh
+>    sudo socat PTY,link=/dev/ttyACM_HGCS,rawer,echo=0,mode=666 \
+>      UDP-LISTEN:14540,reuseaddr,fork
+>    ```
+> 4. Windows 不受此問題影響：com0com 虛擬 COM 是真的裝置，
+>    瀏覽器選另一端 COM（但 Windows 路徑本身亦未實測，見下方）。
 
 ## 權限（Linux）
 
@@ -204,8 +257,11 @@ python3 bridge/tests/test_bridge.py
 
 本機 loopback 自動化測試（UDP listen/connect、TCP connect/listen、
 TCP 斷線重連、TTY 假裝置、64 KiB 隨機分段雙向不遺失、stop 清 symlink、
-stats 計數、web 界面 API 全流程、Windows ctypes 結構檢查），
+stats 計數、web 界面 API 全流程、CSRF simple-request PoC 阻擋、
+壞欄位型別/`port: null` 回 400、負/過大 Content-Length、IPv6
+`::1` 四種模式 roundtrip、Windows ctypes 結構檢查），
 全部有 timeout 防卡死，結尾印 `PASS=/FAIL=` 計數。
+（`python3 -m unittest discover -s bridge/tests -v` 亦可。）
 
 ## 未驗證清單（誠實標記）
 
@@ -216,7 +272,16 @@ stats 計數、web 界面 API 全流程、Windows ctypes 結構檢查），
   真實 COM 數傳、瀏覽器選 COM11，都需要 Windows 實機驗證。
 - **macOS PTY 未實測**：與 Linux 共用同一份 PTY/termios 程式碼，
   但沒有在 macOS 上跑過；Chrome 在 macOS 是否列舉 PTY 亦未確認。
-- **Chrome Web Serial 是否列舉 `/tmp` symlink 未實機驗證**（見上方 ⚠️）。
+- **Chrome Web Serial 是否列舉 `/tmp` symlink 未實機驗證，且預期
+  列舉不到**（Linux Chromium 走 udev、不掃 `/tmp`；見上方 ⚠️ 與
+  替代路徑）。`/dev` symlink / PTY slave 路徑 / socat link 同樣
+  未在真實 Chrome 驗證。
+- **Windows non-blocking TCP connect 完成判定未實測**：已改為
+  `select()` 等 writable/exceptional 後才查 `SO_ERROR`（Winsock 在
+  握手完成前 `SO_ERROR == 0`，舊寫法會誤判已連線），並認
+  `WSAEWOULDBLOCK` 等 Winsock 錯誤碼；但只有假 socket 單元測試 +
+  結構檢查，沒在真實 Windows 跑過。`kernel32` 改
+  `WinDLL(..., use_last_error=True)` 亦同：結構檢查而已。
 - Windows 轉發迴圈是 poll 式（serial read 短 timeout + nonblocking socket），
   延遲/吞吐未量測；Linux/macOS 走 selector 事件迴圈。
 

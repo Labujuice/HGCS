@@ -105,6 +105,64 @@ export function apmModeName(customMode: number, vehicleType = 2): string {
   return `Mode ${customMode}`;
 }
 
+// UI display names ("Guided", "AltHold", "Auto RTL", "Heli_Autorotate")
+// differ from the canonical table keys ("GUIDED", "ALT_HOLD", "AUTO_RTL",
+// "AUTOROTATE"). Normalise by upper-casing and dropping separators, then
+// resolve a few display aliases that normalisation alone cannot bridge.
+const APM_MODE_ALIASES: Record<string, string> = {
+  HELIAUTOROTATE: 'AUTOROTATE',
+  STABILIZED: 'STABILIZE',
+  INITIALIZING: 'INITIALISING',
+  DEPTHHOLD: 'ALT_HOLD', // ArduSub display name
+  POSITIONHOLD: 'POSHOLD',
+  RETURN: 'RTL',
+  RETURNTOHOME: 'RTL',
+  RETURNTOLAUNCH: 'RTL',
+};
+
+function normalizeModeKey(name: string): string {
+  return name.toUpperCase().replace(/[\s_-]+/g, '');
+}
+
+/**
+ * Look up an ArduPilot mode value by name, accepting any casing/separator
+ * style ("Guided", "GUIDED", "AltHold", "alt_hold", "AUTO", "Auto RTL").
+ * `vehicleType` is a MAV_TYPE number (default 2 = quadrotor/copter) or an
+ * ApmVehicleKind; it selects the copter/plane/rover/sub table.
+ * Returns undefined when the mode does not exist for that vehicle kind.
+ */
+export function lookupApmMode(
+  name: string,
+  vehicleType: number | ApmVehicleKind = 2,
+): number | undefined {
+  const kind = typeof vehicleType === 'string'
+    ? vehicleType
+    : apmKindFromVehicleType(vehicleType);
+  const table = apmModeTable(kind);
+  const wanted = normalizeModeKey(name);
+  const aliased = APM_MODE_ALIASES[wanted];
+  for (const [key, value] of Object.entries(table)) {
+    if (normalizeModeKey(key) === wanted) return value;
+    if (aliased !== undefined && key === aliased) return value;
+  }
+  return undefined;
+}
+
+/** Like lookupApmMode, but throws when the mode is unknown. */
+export function normalizeApmMode(
+  name: string,
+  vehicleType: number | ApmVehicleKind = 2,
+): number {
+  const value = lookupApmMode(name, vehicleType);
+  if (value === undefined) {
+    const kind = typeof vehicleType === 'string'
+      ? vehicleType
+      : apmKindFromVehicleType(vehicleType);
+    throw new Error(`Unknown ArduPilot mode: ${name} (${kind})`);
+  }
+  return value;
+}
+
 /**
  * Display name for a heartbeat's custom_mode.
  * autopilot: MAV_AUTOPILOT (12 = PX4, 3 = ArduPilotMega).

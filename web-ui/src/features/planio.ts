@@ -30,18 +30,55 @@ export interface MissionItem {
   complexType?: string;
 }
 
+/**
+ * Geofence zones. `inclusion: true` (the default) = inclusion/protected
+ * zone: the vehicle must stay INSIDE (MAV_CMD 5001 polygon / 5003 circle).
+ * `inclusion: false` = exclusion/no-fly zone: the vehicle must stay
+ * OUTSIDE (5002 polygon / 5004 circle). Never drop or invert this flag:
+ * uploading an inclusion zone as exclusion makes the autopilot treat the
+ * safe area as a no-fly zone.
+ */
+export interface FencePolygon {
+  inclusion: boolean;
+  points: LatLon[];
+}
+
 export interface FenceCircle extends LatLon {
   radius: number;
+  inclusion: boolean;
 }
 
 export interface PlanData {
   mission: MissionItem[];
   fence: {
-    polygons: LatLon[][];
+    polygons: FencePolygon[];
     circles: FenceCircle[];
   };
   rally: LatLonAlt[];
   home?: LatLonAlt;
+}
+
+export function makeFencePolygon(points: LatLon[], inclusion = true): FencePolygon {
+  return { inclusion, points };
+}
+
+export function makeFenceCircle(
+  lat: number,
+  lon: number,
+  radius: number,
+  inclusion = true,
+): FenceCircle {
+  return { lat, lon, radius, inclusion };
+}
+
+/** MAV_CMD for a fence polygon vertex: 5001 inclusion, 5002 exclusion. */
+export function fencePolygonCommand(inclusion: boolean): 5001 | 5002 {
+  return inclusion ? 5001 : 5002;
+}
+
+/** MAV_CMD for a fence circle: 5003 inclusion, 5004 exclusion. */
+export function fenceCircleCommand(inclusion: boolean): 5003 | 5004 {
+  return inclusion ? 5003 : 5004;
 }
 
 export function emptyPlan(): PlanData {
@@ -157,12 +194,12 @@ export function exportPlan(plan: PlanData): string {
     geoFence: {
       circles: plan.fence.circles.map((c) => ({
         circle: { center: [c.lat, c.lon], radius: c.radius },
-        inclusion: true,
+        inclusion: c.inclusion !== false,
         version: 1,
       })),
       polygons: plan.fence.polygons.map((poly) => ({
-        inclusion: true,
-        polygon: poly.map((p) => [p.lat, p.lon]),
+        inclusion: poly.inclusion !== false,
+        polygon: poly.points.map((p) => [p.lat, p.lon]),
         version: 1,
       })),
       version: 2,
@@ -245,24 +282,25 @@ export function importPlan(text: string): PlanData {
   const fence = (doc.geoFence ?? {}) as Record<string, unknown>;
   if (Array.isArray(fence.polygons)) {
     for (const p of fence.polygons as Record<string, unknown>[]) {
-      if (p.inclusion === false) continue; // exclusion zones not modelled
       const ring = Array.isArray(p.polygon) ? p.polygon : [];
-      plan.fence.polygons.push(
-        ring
+      plan.fence.polygons.push({
+        // Preserve exclusion zones (inclusion: false); absent = inclusion.
+        inclusion: p.inclusion !== false,
+        points: ring
           .filter((pt): pt is unknown[] => Array.isArray(pt))
           .map((pt) => ({ lat: num(pt[0]), lon: num(pt[1]) })),
-      );
+      });
     }
   }
   if (Array.isArray(fence.circles)) {
     for (const c of fence.circles as Record<string, unknown>[]) {
-      if (c.inclusion === false) continue;
       const circle = (c.circle ?? {}) as Record<string, unknown>;
       const center = Array.isArray(circle.center) ? circle.center : [];
       plan.fence.circles.push({
         lat: num(center[0]),
         lon: num(center[1]),
         radius: num(circle.radius),
+        inclusion: c.inclusion !== false,
       });
     }
   }
@@ -332,15 +370,21 @@ export function exportKML(plan: PlanData): string {
   );
   plan.rally.forEach((p, i) => point(`rally-${i + 1}`, p, { kind: "rally" }));
   plan.fence.circles.forEach((c, i) =>
-    point(`fence-circle-${i + 1}`, { ...c, alt: 0 }, { kind: "fence-circle", radius: c.radius }),
+    point(`fence-circle-${i + 1}`, { ...c, alt: 0 }, {
+      kind: "fence-circle",
+      radius: c.radius,
+      inclusion: c.inclusion === false ? 0 : 1,
+    }),
   );
   plan.fence.polygons.forEach((poly, i) => {
-    const ring = [...poly, ...(poly.length ? [poly[0]] : [])]
+    const pts = poly.points;
+    const ring = [...pts, ...(pts.length ? [pts[0]] : [])]
       .map((p) => `${p.lon},${p.lat},0`)
       .join(" ");
     placemarks.push(
       `    <Placemark>\n      <name>fence-polygon-${i + 1}</name>\n` +
-        `      <ExtendedData><Data name="kind"><value>fence-polygon</value></Data></ExtendedData>\n` +
+        `      <ExtendedData><Data name="kind"><value>fence-polygon</value></Data>` +
+        `<Data name="inclusion"><value>${poly.inclusion === false ? 0 : 1}</value></Data></ExtendedData>\n` +
         `      <Polygon><outerBoundaryIs><LinearRing><coordinates>${ring}</coordinates></LinearRing></outerBoundaryIs></Polygon>\n    </Placemark>`,
     );
   });
@@ -390,7 +434,9 @@ export function importKML(text: string): PlanData {
       ) {
         ring.pop();
       }
-      if (ring.length >= 3) plan.fence.polygons.push(ring);
+      if (ring.length >= 3) {
+        plan.fence.polygons.push({ inclusion: data.inclusion !== "0", points: ring });
+      }
       continue;
     }
     const pointCoords = /<Point>[\s\S]*?<coordinates>([\s\S]*?)<\/coordinates>/.exec(body);
@@ -403,7 +449,12 @@ export function importKML(text: string): PlanData {
     } else if (kind === "rally") {
       plan.rally.push(p);
     } else if (kind === "fence-circle") {
-      plan.fence.circles.push({ lat: p.lat, lon: p.lon, radius: Number(data.radius ?? 0) });
+      plan.fence.circles.push({
+        lat: p.lat,
+        lon: p.lon,
+        radius: Number(data.radius ?? 0),
+        inclusion: data.inclusion !== "0",
+      });
     } else {
       plan.mission.push({
         command: Number(data.command ?? 16),
@@ -463,15 +514,19 @@ export function exportGPX(plan: PlanData): string {
   );
   plan.rally.forEach((p, i) => parts.push(wpt(`rally-${i + 1}`, p, { kind: "rally" })));
   plan.fence.circles.forEach((c, i) =>
-    parts.push(wpt(`fence-circle-${i + 1}`, { ...c, alt: 0 }, { kind: "fence-circle", radius: c.radius })),
+    parts.push(wpt(`fence-circle-${i + 1}`, { ...c, alt: 0 }, {
+      kind: "fence-circle",
+      radius: c.radius,
+      inclusion: c.inclusion === false ? 0 : 1,
+    })),
   );
   plan.fence.polygons.forEach((poly, i) => {
-    const ring = [...poly, ...(poly.length ? [poly[0]] : [])];
+    const ring = [...poly.points, ...(poly.points.length ? [poly.points[0]] : [])];
     const pts = ring
       .map((p) => `      <trkpt lat="${p.lat}" lon="${p.lon}"><ele>0</ele></trkpt>`)
       .join("\n");
     parts.push(
-      `  <trk>\n    <name>fence-polygon-${i + 1}</name>\n    <extensions><hgcs:kind>fence-polygon</hgcs:kind></extensions>\n    <trkseg>\n${pts}\n    </trkseg>\n  </trk>`,
+      `  <trk>\n    <name>fence-polygon-${i + 1}</name>\n    <extensions><hgcs:kind>fence-polygon</hgcs:kind><hgcs:inclusion>${poly.inclusion === false ? 0 : 1}</hgcs:inclusion></extensions>\n    <trkseg>\n${pts}\n    </trkseg>\n  </trk>`,
     );
   });
   return (
@@ -505,7 +560,12 @@ export function importGPX(text: string): PlanData {
     if (kind === "home") plan.home = p;
     else if (kind === "rally") plan.rally.push(p);
     else if (kind === "fence-circle") {
-      plan.fence.circles.push({ lat: p.lat, lon: p.lon, radius: Number(extValue(body, "radius") ?? 0) });
+      plan.fence.circles.push({
+        lat: p.lat,
+        lon: p.lon,
+        radius: Number(extValue(body, "radius") ?? 0),
+        inclusion: extValue(body, "inclusion") !== "0",
+      });
     } else {
       plan.mission.push({
         command: Number(extValue(body, "command") ?? 16),
@@ -541,7 +601,12 @@ export function importGPX(text: string): PlanData {
     ) {
       ring.pop();
     }
-    if (ring.length >= 3) plan.fence.polygons.push(ring);
+    if (ring.length >= 3) {
+      plan.fence.polygons.push({
+        inclusion: extValue(m[1], "inclusion") !== "0",
+        points: ring,
+      });
+    }
   }
   return plan;
 }

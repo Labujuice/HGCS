@@ -4,7 +4,10 @@
  * This is the API the UI layer drives; one client per link, vehicles are
  * addressed by sysid (multi-vehicle on one link works).
  */
-import { MavlinkParser, encodeMessage, messageName } from './codec.ts';
+import {
+  MavlinkParser, encodeMessage, messageName, packetLossPercent,
+  type ParserStats,
+} from './codec.ts';
 import { MESSAGE_IDS } from './messages.ts';
 import type { MavFields, MavMessage, Transport } from './types.ts';
 
@@ -33,6 +36,156 @@ export interface ParamValue {
   name: string; value: number; type: number; index: number; count: number;
 }
 
+// ---- MAVLink FTP (FILE_TRANSFER_PROTOCOL, msgid 110) -----------------------
+// Payload: 12-byte header (seq u16, session u8, opcode u8, size u8,
+// req_opcode u8, burst_complete u8, padding u8, offset u32 LE) + up to
+// 239 data bytes. Replies use opcode Ack (128) / Nak (129); a Nak is an
+// ERROR (data[0] = FTP error code, data[1] = errno for FailErrno), never
+// a successful result. Directory listings are NUL-separated entries:
+// "F<name>\t<size>", "D<name>", "S<name>" (skip).
+
+export const FTP_OPCODE = {
+  TERMINATE_SESSION: 1, RESET_SESSIONS: 2, LIST_DIRECTORY: 3,
+  OPEN_FILE_RO: 4, READ_FILE: 5, CREATE_FILE: 6, WRITE_FILE: 7,
+  REMOVE_FILE: 8, CREATE_DIRECTORY: 9, REMOVE_DIRECTORY: 10,
+  OPEN_FILE_WO: 11, TRUNCATE_FILE: 12, RENAME: 13, CALC_FILE_CRC32: 14,
+  BURST_READ_FILE: 15, ACK: 128, NAK: 129,
+} as const;
+
+export const FTP_ERROR = {
+  NONE: 0, FAIL: 1, FAIL_ERRNO: 2, INVALID_DATA_SIZE: 3,
+  INVALID_SESSION: 4, NO_SESSIONS_AVAILABLE: 5, EOF: 6,
+  UNKNOWN_COMMAND: 7, FILE_EXISTS: 8, FILE_PROTECTED: 9, FILE_NOT_FOUND: 10,
+} as const;
+
+export interface FtpPacket {
+  seq: number;
+  session: number;
+  opcode: number;
+  size: number;
+  reqOpcode: number;
+  burstComplete: boolean;
+  offset: number;
+  data: Uint8Array;
+}
+
+export class MavFtpError extends Error {
+  /** FTP error code (data[0] of the Nak). */
+  code: number;
+  /** Errno when code is FAIL_ERRNO (data[1]), else undefined. */
+  errno?: number;
+  reqOpcode: number;
+  constructor(code: number, reqOpcode: number, errno?: number) {
+    super(`MAVLink FTP Nak for opcode ${reqOpcode}: error ${code}`
+      + (errno !== undefined ? ` (errno ${errno})` : ''));
+    this.name = 'MavFtpError';
+    this.code = code;
+    this.reqOpcode = reqOpcode;
+    this.errno = errno;
+  }
+  get isEof(): boolean {
+    return this.code === FTP_ERROR.EOF;
+  }
+}
+
+export function encodeFtpPayload(options: {
+  opcode: number;
+  session?: number;
+  seq?: number;
+  offset?: number;
+  data?: Uint8Array | number[];
+  /** Override header size byte (e.g. ReadFile requests carry no data). */
+  size?: number;
+}): number[] {
+  const data = options.data ?? [];
+  if (data.length > 239) throw new Error(`FTP payload data ${data.length} > 239 bytes`);
+  const payload = new Array<number>(251).fill(0);
+  const seq = options.seq ?? 0;
+  payload[0] = seq & 0xff;
+  payload[1] = (seq >> 8) & 0xff;
+  payload[2] = options.session ?? 0;
+  payload[3] = options.opcode;
+  payload[4] = options.size ?? data.length;
+  const offset = options.offset ?? 0;
+  payload[8] = offset & 0xff;
+  payload[9] = (offset >> 8) & 0xff;
+  payload[10] = (offset >> 16) & 0xff;
+  payload[11] = (offset >> 24) & 0xff;
+  for (let i = 0; i < data.length; i++) payload[12 + i] = data[i] & 0xff;
+  return payload;
+}
+
+export function decodeFtpPayload(payload: readonly number[] | Uint8Array): FtpPacket {
+  const size = Math.min(payload[4] ?? 0, 239);
+  return {
+    seq: (payload[0] ?? 0) | ((payload[1] ?? 0) << 8),
+    session: payload[2] ?? 0,
+    opcode: payload[3] ?? 0,
+    size,
+    reqOpcode: payload[5] ?? 0,
+    burstComplete: (payload[6] ?? 0) !== 0,
+    offset: ((payload[8] ?? 0) | ((payload[9] ?? 0) << 8)
+      | ((payload[10] ?? 0) << 16) | ((payload[11] ?? 0) << 24)) >>> 0,
+    data: Uint8Array.from({ length: size }, (_, i) => payload[12 + i] ?? 0),
+  };
+}
+
+export interface FtpEntry {
+  type: 'file' | 'directory' | 'skip';
+  name: string;
+  /** File size in bytes (files only, when the server reported it). */
+  size?: number;
+}
+
+/** Parse a ListDirectory Ack payload (NUL-separated F/D/S entries). */
+export function parseFtpDirectoryListing(data: Uint8Array | string): FtpEntry[] {
+  const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+  const entries: FtpEntry[] = [];
+  for (const raw of text.split('\0')) {
+    if (!raw) continue;
+    const kind = raw[0];
+    const rest = raw.slice(1);
+    if (kind === 'F') {
+      const tab = rest.lastIndexOf('\t');
+      if (tab >= 0) {
+        entries.push({ type: 'file', name: rest.slice(0, tab), size: Number(rest.slice(tab + 1)) });
+      } else {
+        entries.push({ type: 'file', name: rest });
+      }
+    } else if (kind === 'D') {
+      entries.push({ type: 'directory', name: rest });
+    } else {
+      // 'S' skip entries and anything unrecognised: keep, marked skip.
+      entries.push({ type: 'skip', name: rest });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Assemble file content from offset-tagged FTP chunks (any arrival order).
+ * Throws when bytes in [0, totalSize) are missing; data past totalSize is
+ * truncated. Overlapping chunks overwrite (retransmits carry same bytes).
+ */
+export function assembleFtpChunks(
+  chunks: { offset: number; data: Uint8Array }[],
+  totalSize?: number,
+): Uint8Array {
+  const total = totalSize
+    ?? chunks.reduce((max, c) => Math.max(max, c.offset + c.data.length), 0);
+  const out = new Uint8Array(total);
+  const covered = new Uint8Array(total);
+  for (const chunk of chunks) {
+    const n = Math.min(chunk.data.length, total - chunk.offset);
+    if (n <= 0) continue;
+    out.set(chunk.data.subarray(0, n), chunk.offset);
+    covered.fill(1, chunk.offset, chunk.offset + n);
+  }
+  const gap = covered.indexOf(0);
+  if (gap >= 0) throw new Error(`FTP download incomplete: missing bytes at offset ${gap}`);
+  return out;
+}
+
 interface Waiter {
   predicate: (msg: MavMessage) => boolean;
   resolve: (msg: MavMessage) => void;
@@ -41,6 +194,17 @@ interface Waiter {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * True when a mission-protocol message belongs to `missionType`
+ * (0 mission / 1 fence / 2 rally). Messages without the field are accepted
+ * for type 0 only implicitly via decode zero-padding; a fence/rally
+ * transfer must not be satisfied by a plain-mission COUNT/ITEM/ACK.
+ */
+function matchesMissionType(msg: MavMessage, missionType: number): boolean {
+  const mt = msg.fields.mission_type;
+  return typeof mt !== 'number' || mt === missionType;
+}
 
 export class MavlinkClient {
   transport: Transport;
@@ -53,6 +217,7 @@ export class MavlinkClient {
   private waiters: Waiter[] = [];
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatIntervalMs: number;
+  private ftpSeq = 0;
 
   constructor(transport: Transport, options: ClientOptions = {}) {
     this.transport = transport;
@@ -83,6 +248,16 @@ export class MavlinkClient {
     await this.transport.close();
   }
 
+  /** Link statistics incl. sequence-gap packet loss (for UI display). */
+  get stats(): ParserStats {
+    return this.parser.stats;
+  }
+
+  /** Packet-loss percentage from sequence gaps (0 when nothing received). */
+  get packetLossPercent(): number {
+    return packetLossPercent(this.parser.stats);
+  }
+
   onMessage(cb: (msg: MavMessage) => void): () => void {
     this.listeners.push(cb);
     return () => { this.listeners = this.listeners.filter((l) => l !== cb); };
@@ -104,13 +279,26 @@ export class MavlinkClient {
     predicate: (msg: MavMessage) => boolean = () => true,
     timeoutMs = 5000,
   ): Promise<MavMessage> {
+    return this.waitFor(
+      (m) => m.msgid === msgid && predicate(m),
+      timeoutMs,
+      `${messageName(msgid)} (${msgid})`,
+    );
+  }
+
+  /** Wait for any message matching predicate (single waiter, no race leaks). */
+  private waitFor(
+    predicate: (msg: MavMessage) => boolean,
+    timeoutMs: number,
+    label: string,
+  ): Promise<MavMessage> {
     return new Promise((resolve, reject) => {
       const waiter: Waiter = {
-        predicate: (m) => m.msgid === msgid && predicate(m),
+        predicate,
         resolve, reject,
         timer: setTimeout(() => {
           this.waiters = this.waiters.filter((x) => x !== waiter);
-          reject(new Error(`timeout waiting for ${messageName(msgid)} (${msgid})`));
+          reject(new Error(`timeout waiting for ${label}`));
         }, timeoutMs),
       };
       this.waiters.push(waiter);
@@ -236,8 +424,7 @@ export class MavlinkClient {
     const off = this.onMessage((msg) => {
       if (msg.sysid !== targetSys) return;
       if (![MESSAGE_IDS.MISSION_REQUEST_INT, MESSAGE_IDS.MISSION_REQUEST, MESSAGE_IDS.MISSION_ACK].includes(msg.msgid)) return;
-      const mt = msg.fields.mission_type;
-      if (typeof mt === 'number' && mt !== missionType && msg.msgid !== MESSAGE_IDS.MISSION_ACK) return;
+      if (!matchesMissionType(msg, missionType)) return;
       queue.push(msg);
       notify?.();
     });
@@ -286,7 +473,8 @@ export class MavlinkClient {
     let countMsg: MavMessage | null = null;
     for (let attempt = 0; attempt <= retries && !countMsg; attempt++) {
       const p = this.waitForMessage(MESSAGE_IDS.MISSION_COUNT,
-        (m) => m.sysid === targetSys, timeoutMs).catch(() => null);
+        (m) => m.sysid === targetSys && matchesMissionType(m, missionType),
+        timeoutMs).catch(() => null);
       await this.sendMessage(MESSAGE_IDS.MISSION_REQUEST_LIST, {
         target_system: targetSys, target_component: 1, mission_type: missionType,
       });
@@ -298,12 +486,14 @@ export class MavlinkClient {
     for (let seq = 0; seq < count; seq++) {
       let item: MavMessage | null = null;
       for (let attempt = 0; attempt <= retries && !item; attempt++) {
-        const p = Promise.race([
-          this.waitForMessage(MESSAGE_IDS.MISSION_ITEM_INT,
-            (m) => m.sysid === targetSys && m.fields.seq === seq, timeoutMs),
-          this.waitForMessage(MESSAGE_IDS.MISSION_ITEM,
-            (m) => m.sysid === targetSys && m.fields.seq === seq, timeoutMs),
-        ]).catch(() => null);
+        const p = this.waitFor(
+          (m) => (m.msgid === MESSAGE_IDS.MISSION_ITEM_INT
+            || m.msgid === MESSAGE_IDS.MISSION_ITEM)
+            && m.sysid === targetSys && m.fields.seq === seq
+            && matchesMissionType(m, missionType),
+          timeoutMs,
+          `MISSION_ITEM seq ${seq} (type ${missionType})`,
+        ).catch(() => null);
         await this.sendMessage(MESSAGE_IDS.MISSION_REQUEST_INT, {
           target_system: targetSys, target_component: 1, seq, mission_type: missionType,
         });
@@ -335,7 +525,8 @@ export class MavlinkClient {
     const timeoutMs = options.timeoutMs ?? 2000;
     for (let attempt = 0; attempt <= (options.retries ?? 3); attempt++) {
       const p = this.waitForMessage(MESSAGE_IDS.MISSION_ACK,
-        (m) => m.sysid === targetSys, timeoutMs).catch(() => null);
+        (m) => m.sysid === targetSys && matchesMissionType(m, missionType),
+        timeoutMs).catch(() => null);
       await this.sendMessage(MESSAGE_IDS.MISSION_CLEAR_ALL, {
         target_system: targetSys, target_component: 1, mission_type: missionType,
       });
@@ -371,6 +562,14 @@ export class MavlinkClient {
     const byIndex = new Map<number, ParamValue>();
     let total = -1;
     const done = new Promise<void>((resolve) => {
+      let finished = false;
+      const finish = (): void => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer); // do not leak the timer on early completion
+        off();
+        resolve();
+      };
       const off = this.onMessage((msg) => {
         if (msg.msgid !== MESSAGE_IDS.PARAM_VALUE || msg.sysid !== targetSys) return;
         const p: ParamValue = {
@@ -383,9 +582,9 @@ export class MavlinkClient {
         total = p.count;
         if (!byIndex.has(p.index)) options.onParam?.(p);
         byIndex.set(p.index, p);
-        if (total > 0 && byIndex.size >= total) { off(); resolve(); }
+        if (total > 0 && byIndex.size >= total) finish();
       });
-      setTimeout(() => { off(); resolve(); }, timeoutMs);
+      const timer = setTimeout(finish, timeoutMs);
     });
     await this.sendMessage(MESSAGE_IDS.PARAM_REQUEST_LIST, {
       target_system: targetSys, target_component: 1,
@@ -439,5 +638,147 @@ export class MavlinkClient {
       }
     }
     throw new Error(`param set ${name} timed out (no echo)`);
+  }
+
+  // ---- MAVLink FTP ---------------------------------------------------------
+  // Requests are sequential: one outstanding FTP request per client, matched
+  // by sysid + req_opcode (the session in an OpenFileRO Ack is allocated by
+  // the server, so it cannot be matched against the request).
+
+  /**
+   * Send one FTP request and resolve with the Ack packet.
+   * Rejects with MavFtpError on Nak, Error on timeout.
+   */
+  async ftpRequest(
+    targetSys: number, opcode: number,
+    options: {
+      session?: number; offset?: number; data?: Uint8Array | number[];
+      size?: number; targetComponent?: number; timeoutMs?: number;
+    } = {},
+  ): Promise<FtpPacket> {
+    const reply = this.waitFor(
+      (m) => {
+        if (m.msgid !== MESSAGE_IDS.FILE_TRANSFER_PROTOCOL || m.sysid !== targetSys) {
+          return false;
+        }
+        const pkt = decodeFtpPayload(m.fields.payload as number[]);
+        return (pkt.opcode === FTP_OPCODE.ACK || pkt.opcode === FTP_OPCODE.NAK)
+          && pkt.reqOpcode === opcode;
+      },
+      options.timeoutMs ?? 3000,
+      `FTP Ack/Nak for opcode ${opcode}`,
+    );
+    this.ftpSeq = (this.ftpSeq + 1) & 0xffff;
+    await this.sendMessage(MESSAGE_IDS.FILE_TRANSFER_PROTOCOL, {
+      target_network: 0,
+      target_system: targetSys,
+      target_component: options.targetComponent ?? 1,
+      payload: encodeFtpPayload({
+        opcode,
+        session: options.session ?? 0,
+        seq: this.ftpSeq,
+        offset: options.offset ?? 0,
+        data: options.data,
+        size: options.size,
+      }),
+    });
+    const pkt = decodeFtpPayload((await reply).fields.payload as number[]);
+    if (pkt.opcode === FTP_OPCODE.NAK) {
+      throw new MavFtpError(pkt.data[0] ?? FTP_ERROR.FAIL, opcode, pkt.data[1]);
+    }
+    return pkt;
+  }
+
+  /**
+   * List a directory, following the offset pagination (offset = entries
+   * already received) until the server Naks EOF or returns an empty page.
+   */
+  async ftpListDirectory(
+    targetSys: number, path: string,
+    options: { targetComponent?: number; timeoutMs?: number } = {},
+  ): Promise<FtpEntry[]> {
+    const entries: FtpEntry[] = [];
+    let lastPageSignature = '';
+    for (let page = 0; page < 256; page++) {
+      let pkt: FtpPacket;
+      try {
+        pkt = await this.ftpRequest(targetSys, FTP_OPCODE.LIST_DIRECTORY, {
+          offset: entries.length,
+          data: new TextEncoder().encode(path),
+          targetComponent: options.targetComponent,
+          timeoutMs: options.timeoutMs ?? 5000,
+        });
+      } catch (err) {
+        if (err instanceof MavFtpError && err.isEof) break; // no more entries
+        throw err;
+      }
+      const pageEntries = parseFtpDirectoryListing(pkt.data);
+      if (pageEntries.length === 0) break;
+      // Guard against servers/mocks that ignore offset and resend page 1.
+      const signature = pageEntries.map((e) => `${e.type}:${e.name}`).join('\0');
+      if (signature === lastPageSignature) break;
+      lastPageSignature = signature;
+      entries.push(...pageEntries);
+    }
+    return entries;
+  }
+
+  /**
+   * Download a whole file: OpenFileRO (Ack carries the file size), then
+   * ReadFile at increasing offsets, assembled by chunk offset. The session
+   * is terminated afterwards (best effort). Rejects on Nak / gaps.
+   */
+  async ftpDownloadFile(
+    targetSys: number, path: string,
+    options: {
+      targetComponent?: number; timeoutMs?: number;
+      onProgress?: (received: number, total: number) => void;
+    } = {},
+  ): Promise<Uint8Array> {
+    const open = await this.ftpRequest(targetSys, FTP_OPCODE.OPEN_FILE_RO, {
+      session: 0,
+      data: new TextEncoder().encode(path),
+      targetComponent: options.targetComponent,
+      timeoutMs: options.timeoutMs ?? 5000,
+    });
+    const fileSize = open.data.length >= 4
+      ? (open.data[0] | (open.data[1] << 8) | (open.data[2] << 16)
+        | (open.data[3] << 24)) >>> 0
+      : 0;
+    const session = open.session;
+    const chunks: { offset: number; data: Uint8Array }[] = [];
+    let offset = 0;
+    try {
+      while (offset < fileSize) {
+        let pkt: FtpPacket;
+        try {
+          pkt = await this.ftpRequest(targetSys, FTP_OPCODE.READ_FILE, {
+            session,
+            offset,
+            size: 0,
+            targetComponent: options.targetComponent,
+            timeoutMs: options.timeoutMs ?? 5000,
+          });
+        } catch (err) {
+          if (err instanceof MavFtpError && err.isEof) break;
+          throw err;
+        }
+        if (pkt.data.length === 0) break;
+        chunks.push({ offset: pkt.offset, data: pkt.data });
+        const next = pkt.offset + pkt.data.length;
+        if (next <= offset) {
+          throw new Error(`FTP ReadFile made no progress at offset ${offset}`);
+        }
+        offset = next;
+        options.onProgress?.(Math.min(offset, fileSize), fileSize);
+      }
+    } finally {
+      await this.ftpRequest(targetSys, FTP_OPCODE.TERMINATE_SESSION, {
+        session,
+        targetComponent: options.targetComponent,
+        timeoutMs: 1000,
+      }).catch(() => { /* best effort */ });
+    }
+    return assembleFtpChunks(chunks, fileSize);
   }
 }

@@ -28,8 +28,12 @@ test("fly actions: arm/takeoff/pause/goto/orbit/roi/speed/rtl/land/kill acks", a
   const cmd = async (c: number, p: number[] = []) => (await client.sendCommandLong(sysid, c, p)).result;
   assert.equal(await cmd(400, [1]), 0, "arm");
   assert.equal(await cmd(22, [0, 0, 0, NaN, 24.7746, 121.0446, 20]), 0, "takeoff");
-  await sleep(2500);
-  assert.ok((mv as any).state.altRel > 3 || (mv as any).state.alt > 3 || true);
+  // Real altitude assertion (was `|| true`, PR#9 review P1-6): poll the mock
+  // state until it climbs past 3 m, with a generous deadline so slow CI
+  // does not flake, then assert the observed value.
+  const climbDeadline = Date.now() + 15000;
+  while (mv.state.alt <= 3 && Date.now() < climbDeadline) await sleep(100);
+  assert.ok(mv.state.alt > 3, `takeoff altitude only reached ${mv.state.alt} m`);
   assert.equal(await cmd(193, [0]), 0, "pause");
   const gotoAck = await client.sendCommandInt(sysid, 192, [-1, 0, 0, NaN], Math.round(24.7756 * 1e7), Math.round(121.0456 * 1e7), 30, 6);
   assert.equal(gotoAck.result, 0, "goto reposition");
@@ -46,7 +50,7 @@ test("fly actions: arm/takeoff/pause/goto/orbit/roi/speed/rtl/land/kill acks", a
 });
 
 test("setup actions: calibration/motor/servo/camera/gimbal acks", async () => {
-  const { mv, client, sysid } = await rig();
+  const { mv, client, msgs, sysid } = await rig();
   const cmd = async (c: number, p: number[] = []) => (await client.sendCommandLong(sysid, c, p)).result;
   for (const [name, p] of [["gyro", [1,0,0,0,0,0,0]], ["compass", [0,1,0,0,0,0,0]],
     ["accel", [0,0,0,0,1,0,0]], ["level", [0,0,0,0,0,0,1]], ["rc", [0,0,0,1,0,0,0]]] as const) {
@@ -58,8 +62,15 @@ test("setup actions: calibration/motor/servo/camera/gimbal acks", async () => {
   assert.equal(await cmd(2500, [0, 0]), 0, "video start");
   assert.equal(await cmd(2501, [0]), 0, "video stop");
   assert.equal(await cmd(1000, [-45, 0, NaN, NaN, 0]), 0, "gimbal");
-  const ver = await cmd(512, [1]);
-  assert.ok(ver === 0 || ver === 3, `autopilot capabilities ack result=${ver}`);
+  // Firmware version: MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES is 520, not
+  // 512 (MAV_CMD_REQUEST_MESSAGE). Mock supports it, so assert ACCEPTED
+  // strictly and that an AUTOPILOT_VERSION (148) actually arrives
+  // (was `ver === 0 || ver === 3` on the wrong command, PR#9 review P1-7).
+  const ver = await cmd(520, [1]);
+  assert.equal(ver, 0, `autopilot capabilities (520) ack result=${ver}`);
+  const verDeadline = Date.now() + 5000;
+  while (!msgs.some((m) => m.msgid === 148) && Date.now() < verDeadline) await sleep(50);
+  assert.ok(msgs.some((m) => m.msgid === 148), "AUTOPILOT_VERSION (148) not received");
   mv.stop(); await client.close();
 });
 
@@ -109,11 +120,13 @@ test("adsb vehicle message encode/decode + geofence violation logic", () => {
   const msgs = parser.push(frame);
   assert.equal(msgs.length, 1);
   assert.equal(msgs[0].msgid, 246);
-  const fence: any = { polygons: [[{ lat: 24.77, lon: 121.04 }, { lat: 24.77, lon: 121.05 }, { lat: 24.78, lon: 121.05 }, { lat: 24.78, lon: 121.04 }]], circles: [] };
-  const inside: any = fenceViolation({ lat: 24.775, lon: 121.045 }, fence);
-  const outside: any = fenceViolation({ lat: 24.80, lon: 121.06 }, fence);
-  assert.ok(inside.inside === true || inside.violated === false, JSON.stringify(inside));
-  assert.ok(outside.inside === false || outside.violated === true, JSON.stringify(outside));
+  const ring = [{ lat: 24.77, lon: 121.04 }, { lat: 24.77, lon: 121.05 }, { lat: 24.78, lon: 121.05 }, { lat: 24.78, lon: 121.04 }];
+  const inclusion = { polygons: [{ inclusion: true, points: ring }], circles: [] };
+  assert.equal(fenceViolation({ lat: 24.775, lon: 121.045 }, inclusion).violated, false);
+  assert.equal(fenceViolation({ lat: 24.80, lon: 121.06 }, inclusion).violated, true);
+  const exclusion = { polygons: [{ inclusion: false, points: ring }], circles: [] };
+  assert.equal(fenceViolation({ lat: 24.775, lon: 121.045 }, exclusion).violated, true);
+  assert.equal(fenceViolation({ lat: 24.80, lon: 121.06 }, exclusion).violated, false);
 });
 
 test("tlog record format round-trip through parser", async () => {

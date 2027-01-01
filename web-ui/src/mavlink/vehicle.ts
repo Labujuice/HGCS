@@ -1,10 +1,22 @@
 /**
  * VehicleState: aggregates the MAVLink stream of one vehicle into the
  * telemetry snapshot the UI renders (QGC Vehicle equivalent, read side).
+ *
+ * Retained deliberately (not dead code): this is the canonical, tested
+ * telemetry aggregator — tests/mavlink/protocol.test.ts drives it against
+ * the mock vehicle. App.tsx currently duplicates this logic inline; the
+ * integrator should adopt VehicleState (or at least isAutopilotCompid /
+ * isAutopilotHeartbeat below) rather than re-deriving it, so heartbeat
+ * filtering and heading handling stay correct in one place.
  */
 import { messageName } from './codec.ts';
 import { modeName } from './modes.ts';
-import type { MavMessage } from './types.ts';
+import { isAutopilotCompid, type MavMessage } from './types.ts';
+
+/** True when msg is a HEARTBEAT from the autopilot (not camera/gimbal/GCS). */
+export function isAutopilotHeartbeat(msg: MavMessage): boolean {
+  return msg.msgid === 0 && isAutopilotCompid(msg.compid);
+}
 
 export interface StatusText { severity: number; text: string; timestamp: number }
 export interface AdsbVehicle {
@@ -85,6 +97,10 @@ export class VehicleState {
     this.messageCounts[name] = (this.messageCounts[name] ?? 0) + 1;
     switch (msg.msgid) {
       case 0: // HEARTBEAT
+        // Only the autopilot's heartbeat defines vehicle type/mode/armed;
+        // camera/gimbal/GCS heartbeats on the same sysid must not clobber
+        // them (nor refresh lastHeartbeat / this.compid).
+        if (!isAutopilotCompid(msg.compid)) break;
         this.compid = msg.compid;
         this.lastHeartbeat = msg.timestamp;
         t.vehicleType = num(f.type);
@@ -138,7 +154,8 @@ export class VehicleState {
       case 74: // VFR_HUD
         t.position.airspeed = num(f.airspeed);
         t.position.groundspeed = num(f.groundspeed);
-        if (num(f.heading) !== 0) t.position.heading = num(f.heading);
+        // Heading 0 deg (due north) is a valid heading, not "no data".
+        t.position.heading = num(f.heading);
         t.position.throttle = num(f.throttle);
         t.position.climb = num(f.climb);
         break;

@@ -197,23 +197,37 @@ export interface FenceCheck {
 }
 
 /**
- * Inclusion-fence check: when inclusion polygons (resp. circles) exist the
- * position must be inside at least one of them. An empty fence never
- * violates. (Exclusion zones are not modelled in PlanData.)
+ * Geofence check honouring each zone's `inclusion` flag:
+ * - inclusion zones (inclusion !== false): when any exist, the position
+ *   must be inside at least one inclusion polygon and at least one
+ *   inclusion circle (each shape class checked independently, as before);
+ * - exclusion zones (inclusion === false, no-fly): being inside ANY
+ *   exclusion polygon or circle is a violation.
+ * An empty fence never violates.
  */
 export function fenceViolation(pos: LatLon, fence: PlanData["fence"]): FenceCheck {
   const reasons: string[] = [];
+  const inclusionPolys = fence.polygons.filter((p) => p.inclusion !== false);
+  const exclusionPolys = fence.polygons.filter((p) => p.inclusion === false);
+  const inclusionCircles = fence.circles.filter((c) => c.inclusion !== false);
+  const exclusionCircles = fence.circles.filter((c) => c.inclusion === false);
   if (
-    fence.polygons.length > 0 &&
-    !fence.polygons.some((poly) => pointInPolygon(pos, poly))
+    inclusionPolys.length > 0 &&
+    !inclusionPolys.some((poly) => pointInPolygon(pos, poly.points))
   ) {
     reasons.push("outside all inclusion polygons");
   }
+  if (exclusionPolys.some((poly) => pointInPolygon(pos, poly.points))) {
+    reasons.push("inside an exclusion (no-fly) polygon");
+  }
   if (
-    fence.circles.length > 0 &&
-    !fence.circles.some((c) => haversine(pos, c) <= c.radius)
+    inclusionCircles.length > 0 &&
+    !inclusionCircles.some((c) => haversine(pos, c) <= c.radius)
   ) {
     reasons.push("outside all inclusion circles");
+  }
+  if (exclusionCircles.some((c) => haversine(pos, c) <= c.radius)) {
+    reasons.push("inside an exclusion (no-fly) circle");
   }
   return { violated: reasons.length > 0, reasons };
 }

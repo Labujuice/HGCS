@@ -48,6 +48,24 @@ export const MAV_TYPE = {
   GENERIC_MULTIROTOR: 43,
 } as const;
 
+export const MAV_COMP_ID = {
+  ALL: 0, AUTOPILOT1: 1, USER1: 25, TELEMETRY_RADIO: 68,
+  CAMERA: 100, CAMERA2: 101, GIMBAL: 154, GIMBAL2: 155,
+  MISSIONPLANNER: 190, ONBOARD_COMPUTER: 191, PATHPLANNER: 195,
+  OBSTACLE_AVOIDANCE: 196, VISUAL_INERTIAL_ODOMETRY: 197,
+  PAIRING_MANAGER: 198, IMU: 200, GPS: 220, ODID_TXRX_1: 236,
+  UDP_BRIDGE: 240, UART_BRIDGE: 241,
+} as const;
+
+/**
+ * True for HEARTBEATs from the flight controller itself
+ * (MAV_COMP_ID_AUTOPILOT1 = 1; compid 0 tolerated for stacks that send it).
+ * Camera/gimbal/GCS heartbeats must not overwrite vehicle type/mode/armed.
+ */
+export function isAutopilotCompid(compid: number): boolean {
+  return compid === MAV_COMP_ID.AUTOPILOT1 || compid === MAV_COMP_ID.ALL;
+}
+
 export const MAV_MODE_FLAG = {
   CUSTOM_MODE_ENABLED: 1, TEST_ENABLED: 2, AUTO_ENABLED: 4,
   GUIDED_ENABLED: 8, STABILIZE_ENABLED: 16, HIL_ENABLED: 32,

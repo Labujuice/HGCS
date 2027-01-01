@@ -1,10 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { HGCSApi } from "../../app/api";
 import { preflightChecks } from "../../features/preflight";
-import { gamepadToManualControl } from "../../features/joystick";
+import { fenceViolation } from "../../features/geo";
+import { gamepadToManualControl, encodeManualControl } from "../../features/joystick";
+import { PX4_MODES, apmModeTable, apmKindFromVehicleType } from "../../mavlink/modes";
+import { formatAltitude, formatSpeed, downloadBlob, t } from "../format";
 
-const PX4_MODES = ["Manual", "Altitude", "Position", "Hold", "Mission", "Return", "Land", "Takeoff", "Offboard", "Acro", "Stabilized", "Rattitude", "Follow Me"];
-const APM_COPTER_MODES = ["Stabilize", "Acro", "AltHold", "Auto", "Guided", "Loiter", "RTL", "Circle", "Land", "Drift", "Sport", "Flip", "AutoTune", "PosHold", "Brake", "Throw", "Avoid_ADSB", "Guided_NoGPS", "Smart_RTL", "FlowHold", "Follow", "ZigZag", "SystemID", "Heli_Autorotate", "Auto RTL", "Turtle"];
+// Mode list comes from mavlink/modes.ts tables (copter/plane/rover/sub by
+// vehicle type); values are table keys so App's lookupApmMode always hits.
+const prettyMode = (key: string) =>
+  key.toLowerCase().replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
 export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
   const v = api.activeSysid != null ? api.vehicles[api.activeSysid] : undefined;
@@ -27,50 +32,118 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
 
-  // Joystick: guard optional Gamepad API so a denial never freezes the app.
+  // Joystick: <=25 Hz (40 ms interval, never rAF-rate) and wire-encoded via
+  // encodeManualControl (z offset to 0..1000, buttons uint16). Guard the
+  // optional Gamepad API so a denial never freezes the app.
   useEffect(() => {
     if (!joystickOn) return;
-    let raf = 0; let alive = true;
-    const tick = () => {
-      if (!alive) return;
-      raf = requestAnimationFrame(tick);
+    const id = setInterval(() => {
       try {
         const pads = navigator.getGamepads ? navigator.getGamepads() : [];
         const pad = pads && Array.from(pads).find(Boolean);
         if (pad) {
           const mc = gamepadToManualControl(Array.from(pad.axes), pad.buttons.map((b) => b.pressed));
-          api.sendManualControl(mc.x, mc.y, mc.z, mc.r, mc.buttons);
+          const wire = encodeManualControl(mc);
+          api.sendManualControl(wire.x, wire.y, wire.z, wire.r, wire.buttons);
         }
       } catch { /* optional API denied: keep UI alive */ }
-    };
-    tick();
-    return () => { alive = false; cancelAnimationFrame(raf); };
+    }, 40);
+    return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [joystickOn]);
 
+  const [videoError, setVideoError] = useState("");
+  // HLS via hls.js (Chrome/Edge/Firefox have no native HLS); native only
+  // where the browser supports it (Safari). Destroy on unmount/URL change.
+  useEffect(() => {
+    if (!videoOn || videoKind !== "hls" || !videoUrl) return;
+    const video = videoRef.current;
+    if (!video) return;
+    setVideoError("");
+    if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = videoUrl;
+      return () => { video.removeAttribute("src"); video.load(); };
+    }
+    // Lazy-load hls.js only when HLS playback is actually requested so
+    // its ~580 kB chunk stays out of the initial bundle.
+    let hls: any = null;
+    let cancelled = false;
+    import("hls.js").then(({ default: Hls }) => {
+      if (cancelled) return;
+      if (!Hls.isSupported()) { setVideoError("HLS not supported in this browser"); return; }
+      hls = new Hls();
+      hls.on(Hls.Events.ERROR, (_e: any, data: any) => {
+        if (data.fatal) setVideoError(`HLS error: ${data.type}/${data.details}`);
+      });
+      hls.loadSource(videoUrl);
+      hls.attachMedia(video);
+    }).catch((e) => { if (!cancelled) setVideoError(`HLS load failed: ${e?.message ?? e}`); });
+    return () => { cancelled = true; hls?.destroy(); };
+  }, [videoOn, videoKind, videoUrl]);
+
   useEffect(() => {
     if (!videoOn || videoKind !== "webrtc" || !videoUrl) return;
-    // Minimal WHEP client (POST SDP offer, receive answer).
+    // Minimal WHEP client: wait for ICE gathering, check res.ok, and clean
+    // up srcObject + peer connection on unmount.
     const pc = new RTCPeerConnection();
+    let cancelled = false;
     pc.addTransceiver("video", { direction: "recvonly" });
     pc.ontrack = (e) => { if (videoRef.current) videoRef.current.srcObject = e.streams[0]; };
     (async () => {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      const res = await fetch(videoUrl, { method: "POST", headers: { "Content-Type": "application/sdp" }, body: offer.sdp });
+      if (pc.iceGatheringState !== "complete") {
+        await new Promise<void>((resolve) => {
+          const check = () => {
+            if (pc.iceGatheringState === "complete") {
+              pc.removeEventListener("icegatheringstatechange", check); resolve();
+            }
+          };
+          pc.addEventListener("icegatheringstatechange", check);
+          setTimeout(resolve, 3000); // don't hang forever on a stuck gather
+        });
+      }
+      if (cancelled) return;
+      const res = await fetch(videoUrl, {
+        method: "POST", headers: { "Content-Type": "application/sdp" },
+        body: pc.localDescription?.sdp ?? offer.sdp,
+      });
+      if (!res.ok) throw new Error(`WHEP HTTP ${res.status} ${res.statusText}`);
       const answer = await res.text();
+      if (cancelled) return;
       await pc.setRemoteDescription({ type: "answer", sdp: answer });
-    })().catch((e) => console.warn("WebRTC/WHEP failed", e));
-    return () => pc.close();
+    })().catch((e) => { if (!cancelled) setVideoError(`WebRTC/WHEP failed: ${e.message}`); });
+    return () => {
+      cancelled = true;
+      if (videoRef.current) videoRef.current.srcObject = null;
+      pc.close();
+    };
   }, [videoOn, videoKind, videoUrl]);
 
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const fenceEnabled = api.plan.fence.polygons.length + api.plan.fence.circles.length > 0;
+  let fenceViolated = false;
+  if (v && fenceEnabled) {
+    try { fenceViolated = fenceViolation({ lat: v.lat, lon: v.lon }, api.plan.fence).violated; }
+    catch { fenceViolated = false; }
+  }
   const checks = v ? preflightChecks({
     gpsFix: v.gpsFix, satellites: v.gpsSats, batteryPercent: v.batteryPercent,
     batteryVoltage: v.batteryVoltage, mode: v.mode, armed: v.armed,
-    heartbeatAgeSec: (Date.now() - v.lastHeartbeatMs) / 1000, homeSet: !!v.home, fenceEnabled: api.plan.fence.polygons.length + api.plan.fence.circles.length > 0,
-  } as any) : [];
+    heartbeatAgeSec: Math.max(0, (nowMs - v.lastHeartbeatMs) / 1000),
+    homeSet: !!v.home, fenceEnabled, fenceViolated,
+  }) : [];
 
-  const modes = v?.autopilot === 3 ? APM_COPTER_MODES : PX4_MODES;
+  const units = api.settings.units;
+  const lang = api.settings.language;
+  const [modeError, setModeError] = useState("");
+  const modes: Array<{ value: string; label: string }> = v?.autopilot === 3
+    ? Object.keys(apmModeTable(apmKindFromVehicleType(v.vehicleType))).map((k) => ({ value: k, label: prettyMode(k) }))
+    : PX4_MODES.map((m) => ({ value: m.name, label: m.name }));
 
   const screenshot = () => {
     const el = videoRef.current as any;
@@ -90,8 +163,7 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
     const rec = new MediaRecorder(el.captureStream());
     rec.ondataavailable = (e) => chunksRef.current.push(e.data);
     rec.onstop = () => {
-      const blob = new Blob(chunksRef.current, { type: "video/webm" });
-      const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "hgcs-video.webm"; a.click();
+      downloadBlob("hgcs-video.webm", new Blob(chunksRef.current, { type: "video/webm" }));
     };
     rec.start(); recorderRef.current = rec;
   };
@@ -99,7 +171,7 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
   return (
     <>
       <div className="hgcs-card">
-        <h3>Vehicles / 多機</h3>
+        <h3>{t(lang, "vehicles")}</h3>
         {Object.values(api.vehicles).length === 0 && <div>No vehicle. Connect Mock or Serial (ttyACM) above.</div>}
         <table className="hgcs-table"><tbody>
           {Object.values(api.vehicles).map((veh) => (
@@ -107,7 +179,9 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
               <td><input type="checkbox" checked={api.selectedSysids.includes(veh.sysid)} onChange={() => api.toggleSelected(veh.sysid)} /></td>
               <td><button className="hgcs-btn small" onClick={() => api.setActiveSysid(veh.sysid)}>#{veh.sysid}</button></td>
               <td>{veh.autopilot === 3 ? "ArduPilot" : veh.autopilot === 12 ? "PX4" : `AP${veh.autopilot}`}</td>
-              <td>{veh.mode}</td><td>{veh.armed ? "ARMED" : "disarmed"}</td>
+              <td>{veh.mode}</td><td>{veh.armed ? t(lang, "armed") : t(lang, "disarmed")}</td>
+              <td>{formatAltitude(veh.altRel, units)}</td>
+              <td>{formatSpeed(veh.groundspeed, units)}</td>
               <td>{veh.batteryPercent}%</td>
             </tr>
           ))}
@@ -123,13 +197,13 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
       <div className="hgcs-card">
         <h3>{v?.vehicleType === 1 ? "Fixed-wing" : "Copter"} specific</h3>
         {v?.vehicleType === 1 ? (
-          <div className="hgcs-mono">Airspeed {v.airspeed.toFixed(1)} m/s · Groundspeed {v.groundspeed.toFixed(1)} m/s · cannot hover — use Loiter / FW land pattern in Plan. Orbit = loiter circle.</div>
+          <div className="hgcs-mono">Airspeed {formatSpeed(v.airspeed, units)} · Groundspeed {formatSpeed(v.groundspeed, units)} · Alt {formatAltitude(v.altRel, units)} · cannot hover — use Loiter / FW land pattern in Plan. Orbit = loiter circle.</div>
         ) : (
           <div className="hgcs-mono">Hover capable · Orbit/GoTo hold position · vertical takeoff/land.</div>
         )}
       </div>
       <div className="hgcs-card">
-        <h3>Preflight / 飛行前檢查</h3>
+        <h3>{t(lang, "preflight")}</h3>
         {checks.map((c: any) => (
           <div key={c.name} className={c.ok ? "hgcs-check-ok" : "hgcs-check-bad"}>
             {c.ok ? "✓" : "✗"} {c.name} — {c.detail}
@@ -139,12 +213,14 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
       </div>
 
       <div className="hgcs-card">
-        <h3>Flight control</h3>
+        <h3>{t(lang, "flightControl")}</h3>
         <div className="hgcs-row">
-          <label className="hgcs-field">Mode
-            <select value={v?.mode ?? ""} onChange={(e) => api.setMode(e.target.value)} disabled={!v}>
+          <label className="hgcs-field">{t(lang, "mode")}
+            <select value={modes.some((m) => m.value === v?.mode) ? v?.mode : ""}
+              onChange={(e) => { setModeError(""); api.setMode(e.target.value).catch((err) => setModeError(err.message)); }}
+              disabled={!v}>
               <option value="">{v?.mode ?? "(none)"}</option>
-              {modes.map((m) => <option key={m} value={m}>{m}</option>)}
+              {modes.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
             </select>
           </label>
           <label className="hgcs-field">Takeoff alt (m)
@@ -153,14 +229,15 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
         </div>
         <div className="hgcs-row">
           <button className="hgcs-btn warn" disabled={!v} onClick={() => { setPendingArm(!(v?.armed)); setSlide(0); }}>
-            {v?.armed ? "Disarm…" : "Arm…"}
+            {v?.armed ? t(lang, "disarm") : t(lang, "arm")}
           </button>
-          <button className="hgcs-btn primary" disabled={!v} onClick={() => api.takeoff(takeoffAlt)}>Takeoff</button>
-          <button className="hgcs-btn" disabled={!v} onClick={() => api.land()}>Land</button>
-          <button className="hgcs-btn" disabled={!v} onClick={() => api.rtl()}>RTL</button>
-          <button className="hgcs-btn" disabled={!v} onClick={() => api.pause()}>Pause/Hold</button>
-          <button className="hgcs-btn danger" disabled={!v} onClick={() => { if (confirm("KILL motors now?")) api.kill(); }}>Kill</button>
+          <button className="hgcs-btn primary" disabled={!v} onClick={() => api.takeoff(takeoffAlt)}>{t(lang, "takeoff")}</button>
+          <button className="hgcs-btn" disabled={!v} onClick={() => api.land()}>{t(lang, "land")}</button>
+          <button className="hgcs-btn" disabled={!v} onClick={() => api.rtl()}>{t(lang, "rtl")}</button>
+          <button className="hgcs-btn" disabled={!v} onClick={() => api.pause()}>{t(lang, "pause")}</button>
+          <button className="hgcs-btn danger" disabled={!v} onClick={() => { if (confirm("KILL motors now?")) api.kill(); }}>{t(lang, "kill")}</button>
         </div>
+        {modeError && <div className="hgcs-notice">⚠ {modeError}</div>}
         {pendingArm !== null && (
           <div>
             <div>Slide to confirm {pendingArm ? "ARM" : "DISARM"}</div>
@@ -215,9 +292,9 @@ export const FlyPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
         </div>
         <div style={{ fontSize: 11, color: "#94a3b8" }}>RTSP cannot be decoded natively by browsers; transcode RTSP→MJPEG/HLS/WebRTC externally.</div>
         {videoOn && videoKind === "mjpeg" && <img id="hgcs-video-img" src={videoUrl} alt="MJPEG video" style={{ width: "100%" }} onLoad={(e) => { e.currentTarget.dataset.loaded = String(e.currentTarget.naturalWidth); }} />}
+        {videoError && <div className="hgcs-notice">⚠ {videoError}</div>}
         {videoOn && videoKind !== "mjpeg" && (
-          <video id="hgcs-video" ref={videoRef} autoPlay muted controls style={{ width: "100%" }} onLoadedMetadata={(e) => { e.currentTarget.dataset.loaded = String(e.currentTarget.videoWidth); }}
-            src={videoKind === "hls" ? videoUrl : undefined} />
+          <video id="hgcs-video" ref={videoRef} autoPlay muted controls playsInline style={{ width: "100%" }} onLoadedMetadata={(e) => { e.currentTarget.dataset.loaded = String(e.currentTarget.videoWidth); }} />
         )}
         <div className="hgcs-row">
           <button className="hgcs-btn small" onClick={screenshot}>Screenshot</button>

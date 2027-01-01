@@ -105,3 +105,17 @@ export function formatUnit(
 ): string {
   return `${convertUnit(value, kind, units).toFixed(digits)} ${unitLabel(kind, units)}`;
 }
+
+// Display formatters for the UI (F8): metric m / m/s, imperial ft / mph.
+// Internal values stay metric; pass settings.units at every display site.
+export function formatAltitude(metres: number, units: Units, digits = 1): string {
+  return formatUnit(metres, "altitude", units, digits);
+}
+
+export function formatSpeed(metresPerSec: number, units: Units, digits = 1): string {
+  return formatUnit(metresPerSec, "speed", units, digits);
+}
+
+export function formatDistance(metres: number, units: Units, digits = 1): string {
+  return formatUnit(metres, "distance", units, digits);
+}

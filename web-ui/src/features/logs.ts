@@ -16,6 +16,14 @@ export interface TlogMessage {
   version: 1 | 2;
   /** Total packet length in bytes, header + payload + checksum. */
   packetLength: number;
+  /**
+   * Byte offset of the MAVLink packet itself in the file (i.e. just after
+   * the 8-byte timestamp). Replay one frame with
+   * bytes.subarray(offset, offset + packetLength) — see tlogPacket().
+   */
+  offset: number;
+  /** Byte offset of the record's 8-byte timestamp (= offset - 8). */
+  recordOffset: number;
 }
 
 export interface TlogResult {
@@ -119,7 +127,12 @@ export function parseTlog(
       offset += 1;
       continue;
     }
-    messages.push({ timestampUs, ...header });
+    messages.push({
+      timestampUs,
+      ...header,
+      offset: offset + 8,
+      recordOffset: offset,
+    });
     byMsgid[header.msgid] = (byMsgid[header.msgid] ?? 0) + 1;
     bySysid[header.sysid] = (bySysid[header.sysid] ?? 0) + 1;
     offset += 8 + header.packetLength;
@@ -140,6 +153,30 @@ export function parseTlog(
       truncated,
     },
   };
+}
+
+/**
+ * Raw MAVLink packet bytes for one parsed tlog message (a view into
+ * `bytes`, without the 8-byte timestamp) — feed to a MavlinkParser for
+ * frame-by-frame replay.
+ */
+export function tlogPacket(bytes: Uint8Array, message: TlogMessage): Uint8Array {
+  return bytes.subarray(message.offset, message.offset + message.packetLength);
+}
+
+export interface TlogFrame {
+  message: TlogMessage;
+  /** Raw MAVLink packet bytes (view into the source buffer). */
+  packet: Uint8Array;
+}
+
+/**
+ * Parse a .tlog into replayable frames in file order. A player can step
+ * through frames[i].packet (play/pause/seek by index or timestampUs)
+ * instead of pushing the whole timestamped file into a parser at once.
+ */
+export function tlogFrames(bytes: Uint8Array, parsed: TlogResult = parseTlog(bytes)): TlogFrame[] {
+  return parsed.messages.map((message) => ({ message, packet: tlogPacket(bytes, message) }));
 }
 
 // --------------------------------------------------------------------- ULog

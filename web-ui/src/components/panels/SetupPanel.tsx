@@ -1,14 +1,11 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { downloadText } from "../format";
 import type { HGCSApi } from "../../app/api";
 import { searchParams, categorizeParam } from "../../features/params";
 import { exportParams, importParams, diffParams } from "../../features/planio";
 import { failsafeParams } from "../../features/preflight";
 
-function download(name: string, text: string) {
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-  a.download = name; a.click();
-}
+const download = downloadText; // revokes its object URL
 
 export const SetupPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
   const v = api.activeSysid != null ? api.vehicles[api.activeSysid] : undefined;
@@ -17,6 +14,13 @@ export const SetupPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
   const [category, setCategory] = useState("All");
   const [status, setStatus] = useState("");
   const [edit, setEdit] = useState<Record<string, string>>({});
+  // Edits are per-vehicle: switching vehicle must not leak stale values.
+  useEffect(() => { setEdit({}); }, [api.activeSysid]);
+  const setParamChecked = (name: string, raw: string) => {
+    const value = parseFloat(raw);
+    if (!Number.isFinite(value)) { setStatus(`Set ${name} failed: "${raw}" is not a number`); return; }
+    run(`Set ${name}`, () => api.setParam(name, value));
+  };
   const [motor, setMotor] = useState(1);
   const [throttle, setThrottle] = useState(10);
   const [servoCh, setServoCh] = useState(1);
@@ -78,7 +82,10 @@ export const SetupPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
               const changes = [...d.changed, ...d.added.map((a) => ({ name: a.name, from: undefined as number | undefined, to: a.value }))];
               setStatus(`Import diff: ${changes.length} changed/new, ${d.removed.length} removed. ` + changes.slice(0, 12).map((c) => `${c.name}: ${c.from ?? "—"}→${c.to}`).join("; "));
               if (changes.length && confirm(`Apply ${changes.length} parameter changes to vehicle?`)) {
-                for (const c of changes) await api.setParam(c.name, c.to);
+                for (const c of changes) {
+                  if (!Number.isFinite(c.to)) throw new Error(`Param ${c.name}: imported value is not a number`);
+                  await api.setParam(c.name, c.to);
+                }
                 setStatus(`Applied ${changes.length} params`);
               }
             } catch (err: any) { setStatus(`Param import failed: ${err.message}`); }
@@ -90,7 +97,7 @@ export const SetupPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
               <tr key={p.name}><td>{p.name}<div style={{ color: "#64748b" }}>{categorizeParam(p.name)}</div></td>
                 <td><input className="hgcs-input" style={{ width: 110 }} value={edit[p.name] ?? String(p.value)}
                   onChange={(e) => setEdit({ ...edit, [p.name]: e.target.value })} /></td>
-                <td><button className="hgcs-btn small" onClick={() => run(`Set ${p.name}`, () => api.setParam(p.name, parseFloat(edit[p.name] ?? p.value)))}>Set</button></td>
+                <td><button className="hgcs-btn small" onClick={() => setParamChecked(p.name, edit[p.name] ?? String(p.value))}>Set</button></td>
               </tr>))}
             </tbody></table>
         </div>
@@ -136,9 +143,9 @@ export const SetupPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
             .map((p) => (
               <label key={p.name} className="hgcs-field">{p.name}
                 <span className="hgcs-row">
-                  <input type="number" step="any" defaultValue={p.value} id={`setup-${p.name}`} />
-                  <button className="hgcs-btn small" onClick={() => run(`Set ${p.name}`,
-                    () => api.setParam(p.name, parseFloat((document.getElementById(`setup-${p.name}`) as HTMLInputElement).value)))}>Set</button>
+                  <input type="number" step="any" value={edit[p.name] ?? String(p.value)}
+                    onChange={(e) => setEdit({ ...edit, [p.name]: e.target.value })} />
+                  <button className="hgcs-btn small" onClick={() => setParamChecked(p.name, edit[p.name] ?? String(p.value))}>Set</button>
                 </span>
               </label>
             ))}

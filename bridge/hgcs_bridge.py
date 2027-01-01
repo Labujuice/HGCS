@@ -50,8 +50,10 @@ import collections
 import ctypes
 import errno
 import json
+import math
 import os
 import re
+import select
 import selectors
 import signal
 import socket
@@ -61,6 +63,7 @@ import time
 import webbrowser
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 __all__ = [
     "SourceConfig",
@@ -81,6 +84,20 @@ DEFAULT_LINK = "/tmp/ttyACM_HGCS"
 DEFAULT_WEB_PORT = 8765
 _READ_SIZE = 65536
 _MAX_BUFFER = 8 * 1024 * 1024  # per direction; excess is dropped+counted
+_MAX_REQUEST_BODY = 65536  # web API JSON bodies are tiny; cap them
+
+# Winsock error codes.  On Windows, connect_ex() returns these (not the
+# POSIX errno values), so the nonblocking-connect state machine must
+# recognise both spellings.  Values per MSDN / WinSock2.h.
+_WSAEWOULDBLOCK = 10035
+_WSAEINPROGRESS = 10036
+_WSAEALREADY = 10037
+_WSAEISCONN = 10056
+_CONNECT_IN_PROGRESS = frozenset({
+    errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY,
+    _WSAEWOULDBLOCK, _WSAEINPROGRESS, _WSAEALREADY,
+})
+_CONNECT_DONE = frozenset({0, errno.EISCONN, _WSAEISCONN})
 
 IS_WINDOWS = sys.platform.startswith("win")
 
@@ -121,21 +138,45 @@ class SourceConfig:
     reconnect_delay: float = 1.0
 
     def __post_init__(self) -> None:
-        if self.kind not in _SOURCE_KINDS:
+        # Strict types: JSON null / "false" / 1.5 / True must fail here
+        # with ValueError, never crash a caller with TypeError or be
+        # silently coerced (bool("false") is True!).
+        if not isinstance(self.kind, str) or self.kind not in _SOURCE_KINDS:
             raise ValueError(
                 f"unknown source kind {self.kind!r}; expected one of {_SOURCE_KINDS}"
             )
+        if not isinstance(self.host, str) or not self.host.strip():
+            raise ValueError(f"host must be a non-empty string, got {self.host!r}")
+        self.host = self.host.strip()
+        if isinstance(self.baud, bool) or not isinstance(self.baud, int) \
+                or not (1 <= self.baud <= 10_000_000):
+            raise ValueError(f"baud must be an integer in 1..10000000, got {self.baud!r}")
+        if not isinstance(self.reconnect, bool):
+            raise ValueError(f"reconnect must be a boolean, got {self.reconnect!r}")
+        if isinstance(self.reconnect_delay, bool) \
+                or not isinstance(self.reconnect_delay, (int, float)) \
+                or not math.isfinite(self.reconnect_delay) \
+                or self.reconnect_delay < 0:
+            raise ValueError(
+                f"reconnect_delay must be a finite number >= 0, "
+                f"got {self.reconnect_delay!r}"
+            )
+        self.reconnect_delay = float(self.reconnect_delay)
         if self.kind == "tty":
-            if not self.device:
-                raise ValueError("tty source requires device=... (e.g. /dev/ttyUSB0)")
+            if not isinstance(self.device, str) or not self.device.strip():
+                raise ValueError(
+                    "tty source requires device=... (e.g. /dev/ttyUSB0), "
+                    f"got {self.device!r}"
+                )
+            self.device = self.device.strip()
         else:
-            if self.port is None:
-                raise ValueError(f"{self.kind} source requires port=...")
-            if not (0 <= int(self.port) <= 65535):
+            if isinstance(self.port, bool) or not isinstance(self.port, int):
+                raise ValueError(
+                    f"{self.kind} source requires an integer port, "
+                    f"got {self.port!r}"
+                )
+            if not (0 <= self.port <= 65535):
                 raise ValueError(f"port out of range: {self.port!r}")
-            self.port = int(self.port)
-        if self.reconnect_delay < 0:
-            raise ValueError("reconnect_delay must be >= 0")
 
     # Convenience constructors -------------------------------------------
     @classmethod
@@ -161,7 +202,8 @@ class SourceConfig:
     def describe(self) -> str:
         if self.kind == "tty":
             return f"tty {self.device} @ {self.baud} baud"
-        return f"{self.kind} {self.host}:{self.port}"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{self.kind} {host}:{self.port}"
 
 
 def parse_host_port(text: str, default_host: str | None = None) -> tuple[str, int]:
@@ -182,12 +224,132 @@ def parse_host_port(text: str, default_host: str | None = None) -> tuple[str, in
     return default_host, int(text)
 
 
+def _resolve_sockaddr(host: str, port: int, socktype: int,
+                      *, passive: bool = False) -> tuple[int, tuple]:
+    """Resolve ``host`` to (address family, sockaddr) for a socket.
+
+    IPv6 literals (``::1``, from ``parse_host_port("[::1]:5760")``)
+    yield AF_INET6; IPv4 literals yield AF_INET.  For host *names*
+    IPv4 is preferred when both families resolve, preserving the
+    pre-IPv6 behaviour (a SITL listening on 127.0.0.1 must not be
+    missed because ``localhost`` resolved to ::1 first); a name that
+    only resolves to IPv6 still works.
+    """
+    flags = socket.AI_PASSIVE if passive else 0
+    infos = socket.getaddrinfo(
+        host or None, port, socket.AF_UNSPEC, socktype, 0, flags
+    )
+    if not infos:
+        raise socket.gaierror(f"cannot resolve host {host!r}")
+    for wanted in (socket.AF_INET, socket.AF_INET6):
+        for family, _type, _proto, _canon, sockaddr in infos:
+            if family == wanted:
+                return family, sockaddr
+    family, _type, _proto, _canon, sockaddr = infos[0]
+    return family, sockaddr
+
+
+def _make_socket(host: str, port: int, socktype: int,
+                 *, passive: bool = False) -> tuple[socket.socket, tuple]:
+    """Create a socket of the right family for ``host`` (v4 or v6)."""
+    family, sockaddr = _resolve_sockaddr(host, port, socktype, passive=passive)
+    return socket.socket(family, socktype), sockaddr
+
+
+def _poll_connect_completion(sock: socket.socket) -> int | None:
+    """Nonblocking TCP connect completion check.
+
+    Returns ``None`` while the handshake is still in flight, ``0``
+    when connected, or the SO_ERROR code on failure.
+
+    The select() gate is the whole point on Windows: Winsock reports
+    ``SO_ERROR == 0`` *before* the handshake finishes, so polling
+    SO_ERROR alone (the old _run_windows code) declares a connection
+    that does not exist yet.  Per MSDN, a nonblocking connect is
+    complete when the socket becomes writable (success) or
+    exceptional (failure); only then is SO_ERROR meaningful.  The
+    same semantics hold on POSIX.  UNVERIFIED on real Windows --
+    structure/unit tested with a fake socket, see bridge/README.md.
+    """
+    _readable, writable, exceptional = select.select([], [sock], [sock], 0)
+    if not writable and not exceptional:
+        return None  # still connecting; SO_ERROR would lie (0)
+    return sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+
+
+# --------------------------------------------------------------------------
+# Web-API payload field validation (strict types, no silent coercion)
+# --------------------------------------------------------------------------
+
+_INT_TEXT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _field_bool(payload: dict, name: str) -> bool:
+    """Boolean field: only a real bool or "true"/"false" text.
+
+    ``bool("false")`` is True in Python, so truthiness coercion is
+    banned here; anything else (1, "yes", null, ...) is a 400.
+    """
+    value = payload[name]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    raise ValueError(f"{name} must be true or false, got {value!r}")
+
+
+def _field_int(payload: dict, name: str, *, minimum: int,
+               maximum: int) -> int:
+    value = payload[name]
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if isinstance(value, str) and _INT_TEXT_RE.match(value.strip()):
+        value = int(value.strip())
+    if not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if not (minimum <= value <= maximum):
+        raise ValueError(
+            f"{name} out of range {minimum}..{maximum}: {value!r}"
+        )
+    return value
+
+
+def _field_number(payload: dict, name: str, *, minimum: float,
+                  maximum: float) -> float:
+    value = payload[name]
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            raise ValueError(
+                f"{name} must be a number, got {payload[name]!r}"
+            ) from None
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    if not (minimum <= value <= maximum):
+        raise ValueError(
+            f"{name} out of range {minimum}..{maximum}: {value!r}"
+        )
+    return float(value)
+
+
+def _field_str(payload: dict, name: str) -> str:
+    value = payload[name]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            f"{name} must be a non-empty string, got {value!r}"
+        )
+    return value.strip()
+
+
 # --------------------------------------------------------------------------
 # Windows serial via ctypes / Win32 API (no pyserial)
 #
 # The DCB / COMMTIMEOUTS structure *definitions* below use only plain
 # ctypes, so defining them is harmless on Linux/macOS and lets tests
-# check the layout anywhere.  ``ctypes.windll`` is touched exclusively
+# check the layout anywhere.  ``ctypes.WinDLL`` is touched exclusively
 # inside WindowsSerialPort.open(), which refuses to run off Windows,
 # so importing this module never requires Windows.
 # --------------------------------------------------------------------------
@@ -303,7 +465,12 @@ class WindowsSerialPort:
             raise ValueError(
                 f"expected a COM port name like COM10, got {self.port!r}"
             )
-        kernel32 = ctypes.windll.kernel32  # win32-only; never touched elsewhere
+        # use_last_error=True is REQUIRED: without it ctypes does not
+        # capture the Win32 last-error code around each call, and
+        # every ctypes.get_last_error() below reads a stale/zero code
+        # instead of the real failure (access denied, port absent...).
+        # win32-only; never touched elsewhere.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateFileW.restype = ctypes.c_void_p
         kernel32.CreateFileW.argtypes = [
             ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
@@ -516,13 +683,30 @@ class VirtualTtyBridge:
     ) -> None:
         if isinstance(source_config, dict):
             source_config = SourceConfig(**source_config)
+        if not isinstance(link_path, str) or not link_path.strip():
+            raise ValueError(
+                f"link_path must be a non-empty string, got {link_path!r}"
+            )
+        if virtual_com is not None and (
+                not isinstance(virtual_com, str)
+                or not virtual_com.strip()):
+            raise ValueError(
+                f"virtual_com must be a non-empty string, got {virtual_com!r}"
+            )
+        if isinstance(virtual_baud, bool) \
+                or not isinstance(virtual_baud, int) \
+                or not (1 <= virtual_baud <= 10_000_000):
+            raise ValueError(
+                f"virtual_baud must be an integer in 1..10000000, "
+                f"got {virtual_baud!r}"
+            )
         self.config = source_config
         self.link_path = link_path
         self.on_status = on_status
         if virtual_com is None and IS_WINDOWS and _is_com_port(link_path):
             virtual_com = link_path
         self.virtual_com = virtual_com.strip().upper() if virtual_com else None
-        self.virtual_baud = int(virtual_baud)
+        self.virtual_baud = virtual_baud
 
         self._stats = _Stats()
         self._lock = threading.Lock()
@@ -712,10 +896,14 @@ class VirtualTtyBridge:
     def _prepare_source(self) -> None:
         kind = self.config.kind
         if kind == "udp-listen":
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            # Family follows the host: ::1 -> AF_INET6, 127.0.0.1 -> v4.
+            sock, sockaddr = _make_socket(
+                self.config.host, self.config.port,
+                socket.SOCK_DGRAM, passive=True,
+            )
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind((self.config.host, self.config.port))
+                sock.bind(sockaddr)
             except BaseException:
                 sock.close()
                 raise
@@ -724,17 +912,26 @@ class VirtualTtyBridge:
             self._source_state = "connected"
             self._mark_connected()
         elif kind == "udp-connect":
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setblocking(False)
-            sock.connect((self.config.host, self.config.port))
+            sock, sockaddr = _make_socket(
+                self.config.host, self.config.port, socket.SOCK_DGRAM
+            )
+            try:
+                sock.setblocking(False)
+                sock.connect(sockaddr)
+            except BaseException:
+                sock.close()
+                raise
             self._source_sock = sock
             self._source_state = "connected"
             self._mark_connected()
         elif kind == "tcp-listen":
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock, sockaddr = _make_socket(
+                self.config.host, self.config.port,
+                socket.SOCK_STREAM, passive=True,
+            )
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind((self.config.host, self.config.port))
+                sock.bind(sockaddr)
                 sock.listen(1)
             except BaseException:
                 sock.close()
@@ -874,20 +1071,24 @@ class VirtualTtyBridge:
                         and self._source_sock is None):
                     self._accept_tcp()  # nonblocking; no client = no-op
                 if self._source_state == "connecting":
-                    err = self._source_sock.getsockopt(
-                        socket.SOL_SOCKET, socket.SO_ERROR
-                    )
+                    # Do NOT poll SO_ERROR alone: Winsock reports
+                    # SO_ERROR == 0 before the handshake completes, so
+                    # the old code marked still-connecting sockets as
+                    # connected on the first loop turn.  Wait for
+                    # writable/exceptional via select() first
+                    # (_poll_connect_completion); None = still in
+                    # flight (WSAEWOULDBLOCK territory), stay put.
+                    err = _poll_connect_completion(self._source_sock)
                     if err == 0:
                         self._source_state = "connected"
                         self._mark_connected()
                         self._set_status(
                             f"connected to {self.config.describe()}"
                         )
-                    elif err not in (errno.EINPROGRESS, errno.EWOULDBLOCK,
-                                     errno.EALREADY):
+                    elif err is not None:
                         self._source_failed(
                             f"cannot connect to {self.config.describe()}: "
-                            f"{os.strerror(err)}"
+                            f"error {err} ({os.strerror(err)})"
                         )
                 # Browser side: virtual COM (read timeout paces the loop).
                 if self._virtual_serial is not None:
@@ -956,15 +1157,25 @@ class VirtualTtyBridge:
         kind = self.config.kind
         try:
             if kind == "tcp-connect":
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.setblocking(False)
-                err = sock.connect_ex((self.config.host, self.config.port))
-                if err in (0, errno.EISCONN):
+                # Family follows the host (::1 -> AF_INET6).  On
+                # Windows connect_ex returns WSAEWOULDBLOCK (10035)
+                # for an in-flight handshake; _CONNECT_IN_PROGRESS
+                # covers both POSIX and Winsock spellings.
+                sock, sockaddr = _make_socket(
+                    self.config.host, self.config.port, socket.SOCK_STREAM
+                )
+                try:
+                    sock.setblocking(False)
+                    err = sock.connect_ex(sockaddr)
+                except BaseException:
+                    sock.close()
+                    raise
+                if err in _CONNECT_DONE:
                     self._source_sock = sock
                     self._source_state = "connected"
                     self._mark_connected()
                     self._set_status(f"connected to {self.config.describe()}")
-                elif err in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+                elif err in _CONNECT_IN_PROGRESS:
                     self._source_sock = sock
                     self._source_state = "connecting"
                 else:
@@ -1045,7 +1256,9 @@ class VirtualTtyBridge:
         self._source_sock = conn
         self._source_state = "connected"
         self._mark_connected()
-        self._set_status(f"TCP client connected from {addr[0]}:{addr[1]}")
+        peer = f"[{addr[0]}]:{addr[1]}" if ":" in str(addr[0]) \
+            else f"{addr[0]}:{addr[1]}"
+        self._set_status(f"TCP client connected from {peer}")
 
     # -- data path ------------------------------------------------------------
 
@@ -1448,7 +1661,10 @@ def main(argv: list[str] | None = None) -> int:
 #                       link (POSIX) or virtual_com (Windows)
 #   POST /api/stop      stop the bridge (idempotent)
 # Binds 127.0.0.1 by default -- it can start/stop the bridge, so keep
-# it local unless you know why not.
+# it local unless you know why not.  Loopback binding alone does not
+# stop drive-by CSRF from other web pages, so POSTs additionally
+# require Content-Type: application/json and a loopback same-origin
+# Origin/Referer when those headers are present (see _csrf_rejection).
 # --------------------------------------------------------------------------
 
 class BridgeController:
@@ -1486,8 +1702,59 @@ class BridgeController:
             self._log.append(line)
 
     # -- lifecycle -----------------------------------------------------------
+    @staticmethod
+    def _validated_payload(payload: dict | None) -> dict:
+        """Strictly validate every known /api/start field.
+
+        Returns a normalised dict containing only the fields that
+        were present.  Any bad type -- ``port: null`` (the web UI
+        sends that when the port box is cleared), ``port: "abc"``,
+        ``reconnect: "yes"``, ``host: 123`` -- raises ValueError so
+        the HTTP layer answers 400 JSON instead of crashing the
+        handler with an uncaught TypeError.  Fields are validated
+        even when the chosen kind does not use them, so a malformed
+        request is rejected whole rather than half-applied.
+        """
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise ValueError(
+                f"payload must be a JSON object, got {payload!r}"
+            )
+        out: dict = {}
+        for alias in ("kind", "source_kind", "type"):
+            if alias in payload:
+                kind = _field_str(payload, alias).replace("_", "-")
+                out.setdefault("kind", kind)
+        if "host" in payload:
+            out["host"] = _field_str(payload, "host")
+        if "port" in payload:
+            out["port"] = _field_int(payload, "port",
+                                     minimum=0, maximum=65535)
+        if "device" in payload:
+            out["device"] = _field_str(payload, "device")
+        if "baud" in payload:
+            out["baud"] = _field_int(payload, "baud",
+                                     minimum=1, maximum=10_000_000)
+        if "reconnect" in payload:
+            out["reconnect"] = _field_bool(payload, "reconnect")
+        if "reconnect_delay" in payload:
+            out["reconnect_delay"] = _field_number(
+                payload, "reconnect_delay", minimum=0.0, maximum=3600.0
+            )
+        for alias in ("link_path", "link"):
+            if alias in payload:
+                out.setdefault("link_path", _field_str(payload, alias))
+        if "virtual_com" in payload:
+            out["virtual_com"] = _field_str(payload, "virtual_com")
+        if "virtual_baud" in payload:
+            out["virtual_baud"] = _field_int(
+                payload, "virtual_baud", minimum=1, maximum=10_000_000
+            )
+        return out
+
     def start_bridge(self, payload: dict | None = None) -> dict:
-        payload = dict(payload or {})
+        payload = self._validated_payload(payload)
         with self._lock:
             if self._bridge is not None and self._bridge.running:
                 raise ValueError("bridge is already running; stop it first")
@@ -1497,15 +1764,15 @@ class BridgeController:
             config = self._config_from_payload(payload)
             bridge = VirtualTtyBridge(
                 config,
-                link_path=(payload.get("link_path")
-                           or payload.get("link")
-                           or self.defaults["link_path"]),
+                link_path=payload.get("link_path",
+                                      self.defaults["link_path"]),
                 on_status=self._append_log,
-                virtual_com=(payload.get("virtual_com")
-                             or self.defaults["virtual_com"]
-                             if IS_WINDOWS else payload.get("virtual_com")),
-                virtual_baud=int(payload.get(
-                    "virtual_baud", self.defaults["virtual_baud"])),
+                virtual_com=payload.get(
+                    "virtual_com",
+                    self.defaults["virtual_com"] if IS_WINDOWS else None,
+                ),
+                virtual_baud=payload.get(
+                    "virtual_baud", self.defaults["virtual_baud"]),
             )
             bridge.start()  # bind/open errors propagate to the caller
             self._bridge = bridge
@@ -1521,21 +1788,23 @@ class BridgeController:
         return self.status_dict()
 
     def _config_from_payload(self, payload: dict) -> SourceConfig:
-        kind = str(payload.get("kind") or payload.get("source_kind")
-                   or payload.get("type")
-                   or self.defaults["kind"]).replace("_", "-")
+        # Re-validate (idempotent on _validated_payload output) so
+        # direct callers get the same strict types as the HTTP API.
+        # In particular reconnect goes through _field_bool: the old
+        # bool(payload["reconnect"]) turned "false" into True.
+        payload = self._validated_payload(payload)
+        kind = payload.get("kind", self.defaults["kind"])
         common = {}
         if "reconnect" in payload:
-            common["reconnect"] = bool(payload["reconnect"])
+            common["reconnect"] = payload["reconnect"]
         if "reconnect_delay" in payload:
-            common["reconnect_delay"] = float(payload["reconnect_delay"])
+            common["reconnect_delay"] = payload["reconnect_delay"]
         if kind == "tty":
-            device = str(payload.get("device")
-                         or self.defaults["device"]).strip()
-            baud = int(payload.get("baud", self.defaults["baud"]))
+            device = payload.get("device", self.defaults["device"])
+            baud = payload.get("baud", self.defaults["baud"])
             return SourceConfig.tty(device, baud=baud, **common)
-        host = str(payload.get("host") or self.defaults["host"]).strip()
-        port = int(payload.get("port", self.defaults["port"]))
+        host = payload.get("host", self.defaults["host"])
+        port = payload.get("port", self.defaults["port"])
         factory = {
             "udp-listen": SourceConfig.udp_listen,
             "udp-connect": SourceConfig.udp_connect,
@@ -1738,6 +2007,44 @@ setInterval(refresh, 500);
 """
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _header_url_is_local(value: str, server_port: int, *,
+                         allow_path: bool) -> bool:
+    """True iff an Origin/Referer header is this bridge's own origin.
+
+    Loopback host (localhost / 127.0.0.1 / ::1) *and* the same port
+    the web interface is actually served on -- a random local dev
+    server on another port is still a different origin and must not
+    drive /api/start.  ``Origin: null`` (sandboxed iframe, file://)
+    and unparseable values are not local.
+    """
+    value = value.strip()
+    if not value or value.lower() == "null":
+        return False
+    try:
+        parsed = urlparse(value)
+        port = parsed.port  # raises ValueError on a bogus port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if hostname not in _LOOPBACK_HOSTS:
+        return False
+    effective_port = port if port is not None else (
+        443 if parsed.scheme == "https" else 80
+    )
+    if effective_port != server_port:
+        return False
+    if not allow_path and parsed.path not in ("", "/"):
+        return False
+    return True
+
+
 def make_web_server(host: str = "127.0.0.1", port: int = DEFAULT_WEB_PORT,
                     controller: BridgeController | None = None,
                     initial: SourceConfig | None = None,
@@ -1784,21 +2091,93 @@ def make_web_server(host: str = "127.0.0.1", port: int = DEFAULT_WEB_PORT,
                 self._send_json(404, {"ok": False,
                                       "error": f"not found: {path}"})
 
+        def _csrf_rejection(self) -> tuple[int, str] | None:
+            """CSRF gate for the state-changing POST endpoints.
+
+            Binding 127.0.0.1 is NOT a defence: any web page the user
+            visits can fire a CORS "simple request" (text/plain, no
+            preflight) at http://127.0.0.1:8765/api/start and start
+            or stop the bridge blind.  So a POST must prove it is
+            our own UI or a local non-browser client:
+
+            * Origin / Referer, when present, must be this server's
+              own loopback origin (same host class, same port);
+              anything else -- https://evil.example, Origin: null,
+              another localhost port -- is 403.
+            * Sec-Fetch-Site, when present, must be same-origin/none.
+            * Content-Type must be application/json.  A cross-origin
+              page cannot send that without a CORS preflight, which
+              this server never approves, so requiring it kills the
+              simple-request drive-by.  Local CLI/curl clients send
+              no Origin and are allowed, but still need JSON.
+
+            Returns (status, error) to reject, or None to proceed.
+            Nothing is started/stopped on a rejection.
+            """
+            server_port = self.server.server_address[1]
+            origin = self.headers.get("Origin")
+            if origin is not None and not _header_url_is_local(
+                    origin, server_port, allow_path=False):
+                return 403, f"forbidden Origin: {origin!r}"
+            referer = self.headers.get("Referer")
+            if referer is not None and not _header_url_is_local(
+                    referer, server_port, allow_path=True):
+                return 403, f"forbidden Referer: {referer!r}"
+            fetch_site = self.headers.get("Sec-Fetch-Site")
+            if fetch_site is not None and fetch_site.strip().lower() \
+                    not in ("same-origin", "none"):
+                return 403, f"forbidden Sec-Fetch-Site: {fetch_site!r}"
+            content_type = self.headers.get("Content-Type") or ""
+            media_type = content_type.split(";", 1)[0].strip().lower()
+            if media_type != "application/json":
+                return 415, (
+                    "Content-Type must be application/json, "
+                    f"got {content_type!r}"
+                )
+            return None
+
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
             if path not in ("/api/start", "/api/stop"):
                 self._send_json(404, {"ok": False,
                                       "error": f"not found: {path}"})
                 return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
+            rejection = self._csrf_rejection()
+            if rejection is not None:
+                code, error = rejection
+                self._send_json(code, {"ok": False, "error": error})
+                return
+            if self.headers.get("Transfer-Encoding") is not None:
+                self._send_json(400, {"ok": False, "error":
+                                      "Transfer-Encoding not supported"})
+                return
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
                 length = 0
-            if length > 65536:
+            else:
+                text = raw_length.strip()
+                # Digits only: a negative, signed, fractional or
+                # junk Content-Length is a 400, never silently 0
+                # (and never passed to rfile.read()).
+                if re.fullmatch(r"[0-9]+", text) is None:
+                    self._send_json(400, {"ok": False, "error":
+                                          f"bad Content-Length: "
+                                          f"{raw_length!r}"})
+                    return
+                if len(text) > 18:
+                    self._send_json(413, {"ok": False,
+                                          "error": "request body too large"})
+                    return
+                length = int(text)
+            if length > _MAX_REQUEST_BODY:
                 self._send_json(413, {"ok": False,
                                       "error": "request body too large"})
                 return
             raw = self.rfile.read(length) if length > 0 else b""
+            if len(raw) < length:
+                self._send_json(400, {"ok": False,
+                                      "error": "incomplete request body"})
+                return
             try:
                 payload = json.loads(raw.decode("utf-8")) if raw else {}
                 if not isinstance(payload, dict):
@@ -1812,12 +2191,21 @@ def make_web_server(host: str = "127.0.0.1", port: int = DEFAULT_WEB_PORT,
                     result = controller.start_bridge(payload)
                 else:
                     result = controller.stop_bridge()
-            except (ValueError, OSError, RuntimeError) as exc:
+            except (ValueError, TypeError, OSError, RuntimeError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:  # never drop the connection silently
+                self._send_json(500, {"ok": False,
+                                      "error": f"internal error: {exc}"})
                 return
             self._send_json(200, result)
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    class _Server(ThreadingHTTPServer):
+        # ThreadingHTTPServer defaults to AF_INET; an IPv6 web host
+        # (e.g. --web-host ::1) needs AF_INET6 to bind at all.
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+    server = _Server((host, port), Handler)
     server.daemon_threads = True
     server.controller = controller  # type: ignore[attr-defined]
     return server
@@ -1841,7 +2229,8 @@ def run_web(initial: SourceConfig | None = None,
         print(f"error: cannot bind web interface {web_host}:{web_port}: {exc}",
               file=sys.stderr)
         return 1
-    url = f"http://{web_host}:{server.server_address[1]}/"
+    url_host = f"[{web_host}]" if ":" in web_host else web_host
+    url = f"http://{url_host}:{server.server_address[1]}/"
     print(f"HGCS bridge web interface: {url}", flush=True)
     print("Ctrl-C to stop.", flush=True)
     if open_browser:

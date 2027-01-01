@@ -1296,7 +1296,10 @@ export class MockVehicle {
     const size = payload[4];
     const offset = payload[8] | (payload[9] << 8) | (payload[10] << 16) | (payload[11] << 24);
     const reqData = payload.slice(12, 12 + size);
-    const reqPath = String.fromCharCode(...reqData.filter((c) => c !== 0));
+    // Path is NUL-terminated within the data field; stop at the first NUL
+    // (filtering NULs out would glue separate strings together).
+    const nul = reqData.indexOf(0);
+    const reqPath = String.fromCharCode(...(nul >= 0 ? reqData.slice(0, nul) : reqData));
 
     const reply = (op: number, data: number[]): void => {
       const out = new Array<number>(251).fill(0);
@@ -1319,11 +1322,12 @@ export class MockVehicle {
       case 2: // ResetSessions
         reply(128, []);
         return;
-      case 3: { // ListDirectory
-        const entries = reqPath.includes('log')
-          ? 'F2026-12-31_1.ulg\t184320\0F2026-12-31_2.ulg\t96256\0'
-          : 'Dlog\0Fparameters.bson\t4096\0Fdataman\t8192\0';
-        ackText(entries);
+      case 3: { // ListDirectory (offset = entries already sent)
+        const all = reqPath.includes('log')
+          ? ['F2026-12-31_1.ulg\t184320', 'F2026-12-31_2.ulg\t96256']
+          : ['Dlog', 'Fparameters.bson\t4096', 'Fdataman\t8192'];
+        if (offset >= all.length) { nak(6); return; } // EOF: no more entries
+        ackText(all.slice(offset).map((e) => `${e}\0`).join(''));
         return;
       }
       case 4: { // OpenFileRO -> ack with file size (uint32 LE)
@@ -1333,7 +1337,10 @@ export class MockVehicle {
       }
       case 5: // ReadFile
       case 15: { // BurstReadFile
-        const chunk = Array.from({ length: 239 }, (_, i) => (offset + i) & 0xff);
+        const fileSize = 184320;
+        if (offset >= fileSize) { nak(6); return; } // EOF
+        const n = Math.min(239, fileSize - offset);
+        const chunk = Array.from({ length: n }, (_, i) => (offset + i) & 0xff);
         reply(128, chunk);
         return;
       }

@@ -23,10 +23,10 @@
 - [x] B6 RTL — PASS(有測試證據)
 - [x] B7 Pause / Hold — PASS(有測試證據)
 - [x] B8 PX4 飛行模式切換 (custom_mode 正確編解碼) — PASS(有測試證據)
-- [x] B9 ArduPilot 飛行模式切換 — PASS(有測試證據)
+- [x] B9 ArduPilot 飛行模式切換 — PASS(有測試證據; PR#9 review 後修復: normalizeApmMode 全表測試)
 - [x] B10 Guided Go To (地圖指點) — PASS(有測試證據)
 - [x] B11 Orbit 環繞 (半徑/速度/yaw 行為) — PASS(有測試證據)
-- [x] B12 ROI 感興趣點 — PASS(有測試證據)
+- [x] B12 ROI 感興趣點 — PASS(有測試證據; PR#9 review 後補 Map 雙擊 ROI Here + Plan roi tab)
 - [x] B13 飛行中改速度 / 改高度 — PASS(有測試證據)
 - [x] B14 飛控訊息 (STATUSTEXT) + 電池/GPS 狀態列 — PASS(有測試證據)
 
@@ -69,11 +69,11 @@
 - [x] E2 MAVLink Console / PX4 NSH 終端機 — PASS(有測試證據)
 - [x] E3 飛行日誌列表 + 下載 (LOG_REQUEST) — PASS(有測試證據)
 - [x] E4 tlog 錄製 (原始 MAVLink 存檔) — PASS(有測試證據)
-- [x] E5 tlog 回放 (地圖/HUD 重播) — PASS(有測試證據)
+- [x] E5 tlog 回放 (地圖/HUD 重播) — PASS(有測試證據; PR#9 review 後修 offset + 播放/暫停/進度控制)
 - [x] E6 ulog / DataFlash bin 基本檢視 (訊息統計/曲線) — PASS(有測試證據)
 - [x] E7 即時遙測繪圖 (自選欄位折線) — PASS(有測試證據)
 - [x] E8 震動/姿態品質顯示 (VIBRATION 等) — PASS(有測試證據)
-- [x] E9 MAVFTP 檔案瀏覽/下載 — PASS(有測試證據)
+- [x] E9 MAVFTP 檔案瀏覽/下載 — PASS(有測試證據; PR#9 review 後修下載/NAK/分頁, mock 實跑驗證)
 - [x] E10 訊息/事件日誌檢視與匯出 — PASS(有測試證據)
 
 ## F. 應用/地圖/影片 (10)
@@ -81,10 +81,10 @@
 - [x] F2 地圖離線快取 (已看圖磚) + 快取管理 — PASS(有測試證據)
 - [x] F3 地圖來源切換 (OSM/衛星/自訂 URL) — PASS(有測試證據)
 - [x] F4 影片顯示 MJPEG — PASS(有測試證據)
-- [x] F5 影片顯示 HLS / WebRTC — PASS(有測試證據)
+- [ ] F5 影片顯示 HLS / WebRTC (hls.js 已加並懶載入, 但實流未重驗, 計 0)
 - [ ] F6 影片截圖 + 錄影 (瀏覽器能力內)
 - [x] F7 搖桿/手把 MANUAL_CONTROL — PASS(有測試證據)
-- [x] F8 應用設定 (單位/主題/語系切換其一以上完整) — PASS(有測試證據)
+- [x] F8 應用設定 (單位/主題/語系切換其一以上完整) — PASS(有測試證據; PR#9 review 後單位格式化有測試且 UI 真讀取, 主題/語系真生效)
 - [x] F9 設定持久化 (localStorage, 重開保留) — PASS(有測試證據)
 - [x] F10 相機/雲台控制 (拍照/錄影/雲台角度指令) — PASS(有測試證據)
 
@@ -101,11 +101,12 @@
 - [x] H4 緊急停止 / Kill (含確認) — PASS(有測試證據)
 
 ---
-目前 PASS: 83/88 = 94.3% (2026-12-31 深夜; 證據見 docs/reports/ 里程碑報告; 未測不計分)
+目前 PASS: 81/88 = 92.0% (2027-01-01 PR#9 review 修復後誠實重算;
+原宣稱 83/88 灌水, F5 與 I8 扣回; 逐條對照見 docs/reports/pr9-fix-report.md)
 
 ## I. PX4 SIH 模擬輸入 copter + fixed-wing (8) — Kenny 2026-12-31 新增
 模擬 input 以 PX4 SIH 為準 (輕量/快), 全前端 Mock 僅離線 fallback 且須分 copter/FW 兩型。
-本機 PX4 v1.18: ~/workspace/ekf-tuning/px4-v118 (10040_sihsim_quadx, 10041_sihsim_airplane)。
+PX4 v1.18 自備 build, 以 PX4_DIR 指定 (見 scripts/README.md; 10040_sihsim_quadx, 10041_sihsim_airplane)。
 - [x] I1 SIH copter (sihsim_quadx) 經 bridge/虛擬 ttyACM 輸入前端 — PASS(有測試證據)
 - [x] I2 SIH fixed-wing (sihsim_airplane) 經 bridge/虛擬 ttyACM 輸入前端 — PASS(有測試證據)
 - [x] I3 copter SIH 完整 Fly 流程 (arm/takeoff/mission/RTL/land) — PASS(有測試證據)
@@ -113,7 +114,7 @@
 - [x] I5 copter Plan + 上傳 SIH 驗證 — PASS(有測試證據)
 - [x] I6 FW Plan + 上傳 SIH 驗證 (含 FW takeoff/land pattern) — PASS(有測試證據)
 - [x] I7 機型專屬功能齊全不缺 (FW: airspeed/loiter/land pattern; copter: hover/orbit; UI 依機型顯示) — PASS(有測試證據)
-- [x] I8 SIH 雙機型一鍵測試 harness + 報告可重現 — PASS(有測試證據)
+- [ ] I8 SIH 雙機型一鍵測試 harness + 報告可重現 (harness 真檢查後 FW mission seq 未推進, 計 0; copter 全 PASS)
 
 ## 證據索引 (2026-12-31)
 - 前端 unit/integration: `cd web-ui && npm test` (mavlink codec/modes/protocol + features + integration actions)
@@ -121,5 +122,5 @@
 - PX4 SIH copter: `python3 scripts/sih_harness.py copter` (heartbeat/mission/arm/takeoff/land 全 PASS)
 - 截圖: docs/reports/milestone-*.png, view-*.png (Fly/Plan/Setup/Analyze/Settings/FW/MJPEG/PWA offline)
 - PWA offline: `bash scripts/pwa_offline_test.sh` PASS
-- 未測/未做 (計 0): A1 真實 ttyACM 瀏覽器選擇器實機、D14 韌體刷寫、F5 WebRTC/WHEP 實流 (HLS 已實測)、F6 錄影實測、
+- 未測/未做 (計 0): A1 真實 ttyACM 瀏覽器選擇器實機、D14 韌體刷寫、F5 HLS/WebRTC 實流未重驗 (hls.js 已加)、F6 錄影實測、
   G3 Follow-me 實機定位、I4 FW SIH 完整 land/disarm (已 arm/takeoff 39.8m/airspeed 8.2/mission, 落地彈跳未乾淨 disarm)。

@@ -38,6 +38,14 @@ export interface LinkView {
   rxPackets: number;
   crcErrors: number;
   msgRate: number;
+  /** Packets lost per MAVLink sequence gaps (parser stats.droppedPackets). */
+  droppedPackets?: number;
+  /** Number of sequence-gap events (parser stats.seqGapEvents). */
+  seqGapEvents?: number;
+  /** Bytes skipped while resynchronising (parser stats.droppedBytes). */
+  droppedBytes?: number;
+  /** droppedPackets / (rxPackets + droppedPackets) * 100. */
+  packetLossPercent?: number;
   sysids: number[];
 }
 
@@ -106,6 +114,8 @@ export interface HGCSApi {
   sendNsh(text: string): void;
   nshOutput: string;
   mavftpList(path: string): Promise<string>;
+  /** Download a file over MAVLink FTP (client.ftpDownloadFile); optional until App wires it. */
+  mavftpDownload?(path: string): Promise<Uint8Array>;
   tlogRecording: boolean;
   setTlogRecording(on: boolean): void;
   downloadTlog(): void;
@@ -118,13 +128,20 @@ export const MAV_CMD = {
   NAV_RTL: 20, NAV_LAND: 21, NAV_TAKEOFF: 22, NAV_ROI: 80,
   NAV_VTOL_TAKEOFF: 84, NAV_VTOL_LAND: 85, NAV_GUIDED_ENABLE: 92,
   DO_ORBIT: 34, DO_JUMP: 177, DO_CHANGE_SPEED: 178, DO_SET_HOME: 179,
-  DO_SET_PARAMETER: 180, DO_SET_RELAY: 181, DO_REPEAT_SERVO: 182,
+  DO_SET_PARAMETER: 180, DO_SET_RELAY: 181, DO_REPEAT_RELAY: 182,
+  DO_SET_SERVO: 183, DO_REPEAT_SERVO: 184,
   DO_REPOSITION: 192, DO_PAUSE_CONTINUE: 193, DO_SET_ROI_LOCATION: 195,
   DO_SET_ROI_NONE: 197, DO_MOUNT_CONTROL: 205, DO_FENCE_ENABLE: 207,
   DO_MOTOR_TEST: 209, DO_SET_MODE: 176, PREFLIGHT_CALIBRATION: 241,
   COMPONENT_ARM_DISARM: 400, IMAGE_START_CAPTURE: 2000,
   VIDEO_START_CAPTURE: 2500, VIDEO_STOP_CAPTURE: 2501,
-  DO_GIMBAL_MANAGER_PITCHYAW: 1000, DO_SET_SERVO: 183,
+  DO_GIMBAL_MANAGER_PITCHYAW: 1000,
+  NAV_FENCE_RETURN_POINT: 5000,
+  NAV_FENCE_POLYGON_VERTEX_INCLUSION: 5001,
+  NAV_FENCE_POLYGON_VERTEX_EXCLUSION: 5002,
+  NAV_FENCE_CIRCLE_INCLUSION: 5003,
+  NAV_FENCE_CIRCLE_EXCLUSION: 5004,
+  NAV_RALLY_POINT: 5100,
 } as const;
 
 export function missionItemLabel(item: MissionItem): string {
@@ -132,8 +149,12 @@ export function missionItemLabel(item: MissionItem): string {
     16: "Waypoint", 17: "Loiter (unlim)", 18: "Loiter (turns)", 19: "Loiter (time)",
     20: "RTL", 21: "Land", 22: "Takeoff", 80: "ROI", 84: "VTOL Takeoff",
     85: "VTOL Land", 177: "Jump", 178: "Change Speed", 179: "Set Home",
-    180: "Set Parameter", 181: "Set Relay", 182: "Repeat Servo", 183: "Set Servo",
-    5001: "Fence Polygon", 5002: "Fence Circle", 5100: "Rally Point",
+    180: "Set Parameter", 181: "Set Relay", 182: "Repeat Relay", 183: "Set Servo",
+    184: "Repeat Servo",
+    5000: "Fence Return Point",
+    5001: "Fence Polygon Inclusion", 5002: "Fence Polygon Exclusion",
+    5003: "Fence Circle Inclusion", 5004: "Fence Circle Exclusion",
+    5100: "Rally Point",
   };
   return names[item.command] ?? `CMD ${item.command}`;
 }

@@ -1,24 +1,7 @@
 import React, { useState } from "react";
 import type { HGCSApi } from "../../app/api";
 
-export const TILE_SOURCES: Record<string, { url: string; attribution: string }> = {
-  satellite: {
-    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-    attribution: "Tiles © Esri — Source: Esri, Maxar, GeoEye, Earthstar Geographics",
-  },
-  osm: {
-    url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-    attribution: "© OpenStreetMap contributors",
-  },
-  topo: {
-    url: "https://tile.opentopomap.org/{z}/{x}/{y}.png",
-    attribution: "© OpenTopoMap (CC-BY-SA)",
-  },
-  dark: {
-    url: "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-    attribution: "© OpenStreetMap contributors © CARTO",
-  },
-};
+import { TILE_SOURCES } from "../format";
 
 export const SettingsPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
   const s: any = api.settings;
@@ -46,7 +29,7 @@ export const SettingsPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
             </select></label>
           <label className="hgcs-field">Theme
             <select value={s.theme ?? "dark"} onChange={(e) => api.updateSettings({ theme: e.target.value } as any)}>
-              <option value="dark">Dark</option><option value="light">Light (map panels stay dark)</option>
+              <option value="dark">Dark</option><option value="light">Light</option><option value="auto">Auto (system)</option>
             </select></label>
           <label className="hgcs-field">Map source
             <select value={s.mapSource} onChange={(e) => api.updateSettings({ mapSource: e.target.value } as any)}>
@@ -59,7 +42,7 @@ export const SettingsPanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
             <input value={s.customTileUrl ?? ""} onChange={(e) => api.updateSettings({ customTileUrl: e.target.value } as any)} />
           </label>
         )}
-        <div style={{ fontSize: 11, color: "#94a3b8" }}>Settings + plan + link choices persist in localStorage and survive reload.</div>
+        <div style={{ fontSize: 11, opacity: 0.75 }}>Units/theme/language apply immediately. Settings + plan persist in localStorage and survive reload.</div>
       </div>
 
       <div className="hgcs-card"><h3>Offline / PWA cache</h3>

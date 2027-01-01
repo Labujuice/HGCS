@@ -16,6 +16,7 @@ hard timeouts so a broken bridge fails instead of hanging.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -30,6 +31,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -466,6 +468,352 @@ class TestWebApi(BridgeTestCase):
             thread.join(TIMEOUT)
 
 
+class WebApiTestCase(BridgeTestCase):
+    """Shared helpers for web-API security / validation tests."""
+
+    @contextlib.contextmanager
+    def web_server(self):
+        server = make_web_server("127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            yield server, base
+        finally:
+            server.controller.stop_bridge()
+            server.shutdown()
+            server.server_close()
+            thread.join(TIMEOUT)
+
+    def request(self, base, path, payload=None, headers=None, raw=None,
+                content_type="application/json"):
+        hdrs = {}
+        if raw is not None:
+            data = raw
+            if content_type is not None:
+                hdrs["Content-Type"] = content_type
+            method = "POST"
+        elif payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            if content_type is not None:
+                hdrs["Content-Type"] = content_type
+            method = "POST"
+        else:
+            data = None
+            method = "GET"
+        hdrs.update(headers or {})
+        req = urllib.request.Request(base + path, data=data,
+                                     headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8")
+
+    def start_payload(self, **overrides):
+        payload = {
+            "kind": "udp-listen", "host": "127.0.0.1", "port": 0,
+            "link_path": self.link,
+        }
+        payload.update(overrides)
+        return payload
+
+    def assert_not_running(self, base):
+        status, body = self.request(base, "/api/status")
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["running"])
+
+
+class TestWebApiCsrf(WebApiTestCase):
+    """Drive-by CSRF: any visited web page can blind-POST loopback."""
+
+    def test_simple_request_poc_blocked(self) -> None:
+        # Exact review PoC: CORS simple request (text/plain, no
+        # preflight) + foreign Origin must not start the bridge or
+        # create the attacker-chosen symlink.
+        poc_link = os.path.join(self.tmp.name, "hgcs_csrf_poc")
+        with self.web_server() as (_server, base):
+            status, body = self.request(
+                base, "/api/start",
+                raw=json.dumps(self.start_payload(
+                    link_path=poc_link)).encode("utf-8"),
+                content_type="text/plain",
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertIn(status, (403, 415), body)
+            self.assertFalse(json.loads(body)["ok"])
+            self.assert_not_running(base)
+            self.assertFalse(os.path.lexists(poc_link))
+
+    def test_json_with_foreign_origin_or_referer_blocked(self) -> None:
+        with self.web_server() as (server, base):
+            port = server.server_address[1]
+            for headers in (
+                {"Origin": "https://evil.example"},
+                {"Origin": "null"},
+                # Another local origin (different port) is still
+                # cross-origin and must not drive the bridge.
+                {"Origin": f"http://127.0.0.1:{port + 1}"},
+                {"Origin": f"http://localhost:{port + 1}"},
+                {"Referer": "https://evil.example/attack.html"},
+                {"Sec-Fetch-Site": "cross-site"},
+                {"Sec-Fetch-Site": "same-site"},
+            ):
+                status, body = self.request(
+                    base, "/api/start", self.start_payload(),
+                    headers=headers)
+                self.assertEqual(status, 403, (headers, body))
+                self.assertFalse(json.loads(body)["ok"])
+            self.assert_not_running(base)
+            self.assertFalse(os.path.lexists(self.link))
+
+    def test_text_plain_without_origin_rejected_415(self) -> None:
+        with self.web_server() as (_server, base):
+            status, body = self.request(
+                base, "/api/start",
+                raw=json.dumps(self.start_payload()).encode("utf-8"),
+                content_type="text/plain")
+            self.assertEqual(status, 415, body)
+            self.assert_not_running(base)
+            # No Content-Type at all is equally not JSON.
+            status, body = self.request(
+                base, "/api/stop", raw=b"{}", content_type=None)
+            self.assertEqual(status, 415, body)
+
+    def test_same_origin_and_no_origin_json_start_stop(self) -> None:
+        with self.web_server() as (server, base):
+            port = server.server_address[1]
+            same_origin = {
+                "Origin": f"http://127.0.0.1:{port}",
+                "Referer": f"http://127.0.0.1:{port}/",
+                "Sec-Fetch-Site": "same-origin",
+            }
+            status, body = self.request(
+                base, "/api/start", self.start_payload(),
+                headers=same_origin)
+            self.assertEqual(status, 200, body)
+            self.assertTrue(json.loads(body)["running"])
+
+            # A foreign page cannot stop the running bridge either.
+            status, body = self.request(
+                base, "/api/stop", {},
+                headers={"Origin": "https://evil.example"})
+            self.assertEqual(status, 403, body)
+            status, body = self.request(base, "/api/status")
+            self.assertTrue(json.loads(body)["running"])
+
+            status, body = self.request(
+                base, "/api/stop", {}, headers=same_origin)
+            self.assertEqual(status, 200, body)
+            self.assertFalse(json.loads(body)["running"])
+
+            # Local CLI/curl: no Origin, but JSON content type.
+            status, body = self.request(
+                base, "/api/start", self.start_payload())
+            self.assertEqual(status, 200, body)
+            self.assertTrue(json.loads(body)["running"])
+            status, body = self.request(base, "/api/stop", {})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(json.loads(body)["running"])
+
+
+class TestWebApiValidation(WebApiTestCase):
+    """Bad field types -> 400 JSON, handler stays alive."""
+
+    def test_bad_field_types_return_400_not_crash(self) -> None:
+        bad_overrides = [
+            {"port": None},          # review crash: cleared port box
+            {"port": "abc"}, {"port": 1.5}, {"port": True},
+            {"port": -1}, {"port": 65536}, {"port": [14540]},
+            {"host": None}, {"host": 123}, {"host": ""},
+            {"kind": None}, {"kind": 123}, {"kind": ""},
+            {"baud": None}, {"baud": "fast"}, {"baud": True},
+            {"baud": 0}, {"device": None}, {"device": 123},
+            {"reconnect": None}, {"reconnect": "yes"},
+            {"reconnect": 1}, {"reconnect": 0},
+            {"reconnect_delay": None}, {"reconnect_delay": "soon"},
+            {"reconnect_delay": -1}, {"reconnect_delay": True},
+            {"link_path": None}, {"link_path": 123}, {"link_path": ""},
+            {"virtual_com": None}, {"virtual_com": 123},
+            {"virtual_baud": None}, {"virtual_baud": "fast"},
+        ]
+        with self.web_server() as (_server, base):
+            for overrides in bad_overrides:
+                status, body = self.request(
+                    base, "/api/start", self.start_payload(**overrides))
+                self.assertEqual(status, 400, (overrides, body))
+                self.assertFalse(json.loads(body)["ok"])
+            # Non-object / malformed JSON bodies are 400 too.
+            for raw in (b"[1, 2]", b'"start"', b"null", b"{not json"):
+                status, body = self.request(base, "/api/start", raw=raw)
+                self.assertEqual(status, 400, (raw, body))
+            self.assert_not_running(base)
+            # Handler survived every bad request: a valid start works.
+            status, body = self.request(
+                base, "/api/start", self.start_payload())
+            self.assertEqual(status, 200, body)
+            self.assertTrue(json.loads(body)["running"])
+            status, _body = self.request(base, "/api/stop", {})
+            self.assertEqual(status, 200)
+
+    def test_reconnect_string_false_is_actually_false(self) -> None:
+        # bool("false") is True -- the parser must not coerce.
+        with self.web_server() as (server, base):
+            for value, expected in (("false", False), ("true", True),
+                                    (False, False), (True, True)):
+                status, body = self.request(
+                    base, "/api/start",
+                    self.start_payload(reconnect=value))
+                self.assertEqual(status, 200, body)
+                bridge = server.controller._bridge
+                self.assertIs(bridge.config.reconnect, expected)
+                status, _body = self.request(base, "/api/stop", {})
+                self.assertEqual(status, 200)
+
+    def _raw_http(self, port: int, request: bytes) -> tuple[int, str]:
+        with socket.create_connection(("127.0.0.1", port),
+                                      timeout=TIMEOUT) as sock:
+            sock.settimeout(TIMEOUT)
+            sock.sendall(request)
+            sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        text = b"".join(chunks).decode("utf-8", "replace")
+        return int(text.split(" ", 2)[1]), text
+
+    def test_bad_content_length_rejected(self) -> None:
+        with self.web_server() as (server, base):
+            port = server.server_address[1]
+            template = (
+                b"POST /api/stop HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: %s\r\n\r\n{}"
+            )
+            status, _ = self._raw_http(port, template % b"-5")
+            self.assertEqual(status, 400)   # negative
+            status, _ = self._raw_http(port, template % b"abc")
+            self.assertEqual(status, 400)   # non-numeric
+            status, _ = self._raw_http(port, template % b"1.5")
+            self.assertEqual(status, 400)   # fractional
+            status, _ = self._raw_http(port, template % b"999999")
+            self.assertEqual(status, 413)   # over the 64 KiB cap
+            status, _ = self._raw_http(
+                port, template % b"99999999999999999999999999")
+            self.assertEqual(status, 413)   # absurd digit count
+            # Server still alive and responsive afterwards.
+            self.assert_not_running(base)
+
+
+class TestIPv6(BridgeTestCase):
+    """IPv6 literals must pick AF_INET6 end to end, not crash."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        if not socket.has_ipv6:
+            self.skipTest("socket.has_ipv6 is False on this machine")
+        probe = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        try:
+            probe.bind(("::1", 0))
+        except OSError as exc:
+            self.skipTest(f"::1 loopback unavailable here: {exc}")
+        finally:
+            probe.close()
+
+    def test_parse_and_resolve_ipv6(self) -> None:
+        self.assertEqual(
+            hgcs_bridge.parse_host_port("[::1]:5760"), ("::1", 5760))
+        family, sockaddr = hgcs_bridge._resolve_sockaddr(
+            "::1", 5760, socket.SOCK_STREAM)
+        self.assertEqual(family, socket.AF_INET6)
+        self.assertEqual(sockaddr[0], "::1")
+        self.assertEqual(sockaddr[1], 5760)
+        family, _sockaddr = hgcs_bridge._resolve_sockaddr(
+            "127.0.0.1", 5760, socket.SOCK_STREAM)
+        self.assertEqual(family, socket.AF_INET)
+
+    def test_udp_listen_ipv6_roundtrip(self) -> None:
+        bridge = self.start_bridge(
+            SourceConfig.udp_listen(0, host="::1"))
+        slave = self.open_virtual_device()
+        udp = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        udp.settimeout(TIMEOUT)
+        udp.connect(("::1", bridge.source_port))
+        try:
+            udp.send(b"v6-down")
+            self.assertEqual(read_exactly_fd(slave, 7), b"v6-down")
+            write_all_fd(slave, b"v6-up")
+            data, _addr = udp.recvfrom(65536)
+            self.assertEqual(data, b"v6-up")
+        finally:
+            udp.close()
+
+    def test_udp_connect_ipv6_roundtrip(self) -> None:
+        peer = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        peer.bind(("::1", 0))
+        peer.settimeout(TIMEOUT)
+        try:
+            self.start_bridge(
+                SourceConfig.udp_connect("::1", peer.getsockname()[1]))
+            slave = self.open_virtual_device()
+            write_all_fd(slave, b"v6-from-browser")
+            data, addr = peer.recvfrom(65536)
+            self.assertEqual(data, b"v6-from-browser")
+            peer.connect(addr)
+            peer.send(b"v6-from-sitl")
+            self.assertEqual(
+                read_exactly_fd(slave, len(b"v6-from-sitl")),
+                b"v6-from-sitl")
+        finally:
+            peer.close()
+
+    def test_tcp_connect_ipv6_roundtrip(self) -> None:
+        server = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("::1", 0))
+        server.listen(1)
+        server.settimeout(TIMEOUT)
+        try:
+            self.start_bridge(
+                SourceConfig.tcp_connect("::1", server.getsockname()[1]))
+            slave = self.open_virtual_device()
+            conn, _addr = server.accept()
+            try:
+                conn.sendall(b"v6-heartbeat")
+                self.assertEqual(
+                    read_exactly_fd(slave, len(b"v6-heartbeat")),
+                    b"v6-heartbeat")
+                write_all_fd(slave, b"v6-request")
+                self.assertEqual(
+                    read_exactly_sock(conn, len(b"v6-request")),
+                    b"v6-request")
+            finally:
+                conn.close()
+        finally:
+            server.close()
+
+    def test_tcp_listen_ipv6_roundtrip(self) -> None:
+        bridge = self.start_bridge(
+            SourceConfig.tcp_listen(0, host="::1"))
+        slave = self.open_virtual_device()
+        client = socket.create_connection(
+            ("::1", bridge.source_port), timeout=TIMEOUT)
+        try:
+            client.sendall(b"v6-client-to-browser")
+            self.assertEqual(
+                read_exactly_fd(slave, len(b"v6-client-to-browser")),
+                b"v6-client-to-browser")
+            write_all_fd(slave, b"v6-browser-to-client")
+            self.assertEqual(
+                read_exactly_sock(client, len(b"v6-browser-to-client")),
+                b"v6-browser-to-client")
+        finally:
+            client.close()
+
+
 class TestWindowsStructure(unittest.TestCase):
     """Windows ctypes path: structure checks only.
 
@@ -482,9 +830,50 @@ class TestWindowsStructure(unittest.TestCase):
             source = fh.read()
         self.assertNotIn("import tkinter", source)
         self.assertNotIn("import serial", source)
-        # windll must only be touched behind the Windows guard.
-        self.assertIn("ctypes.windll.kernel32", source)
+        # WinDLL must only be touched behind the Windows guard.
+        self.assertIn("ctypes.WinDLL", source)
         self.assertIn("if not IS_WINDOWS", source)
+
+    def test_kernel32_use_last_error(self) -> None:
+        # Without use_last_error=True, ctypes.get_last_error() never
+        # sees the real Win32 error code.  Structure check only --
+        # no Windows machine here to exercise the calls.
+        with open(hgcs_bridge.__file__, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertIn(
+            'ctypes.WinDLL("kernel32", use_last_error=True)', source)
+        self.assertNotIn("ctypes.windll", source)
+        self.assertGreaterEqual(source.count("ctypes.get_last_error()"), 5)
+
+    def test_windows_connect_waits_for_writable(self) -> None:
+        # Regression: Winsock SO_ERROR is 0 before the handshake
+        # finishes, so completion must be gated on select()
+        # writable/exceptional.  Fake socket + patched select --
+        # real Windows behaviour remains UNVERIFIED.
+        with open(hgcs_bridge.__file__, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertIn("_poll_connect_completion(self._source_sock)", source)
+        self.assertIn("_WSAEWOULDBLOCK = 10035", source)
+
+        class FakeSock:
+            def __init__(self, so_error):
+                self.so_error = so_error
+
+            def getsockopt(self, _level, _opt):
+                return self.so_error
+
+        sock = FakeSock(0)  # SO_ERROR already reads 0 mid-handshake
+        with mock.patch.object(hgcs_bridge.select, "select",
+                               return_value=([], [], [])):
+            self.assertIsNone(hgcs_bridge._poll_connect_completion(sock))
+        with mock.patch.object(hgcs_bridge.select, "select",
+                               return_value=([], [sock], [])):
+            self.assertEqual(hgcs_bridge._poll_connect_completion(sock), 0)
+        refused = FakeSock(10061)  # WSAECONNREFUSED
+        with mock.patch.object(hgcs_bridge.select, "select",
+                               return_value=([], [], [refused])):
+            self.assertEqual(
+                hgcs_bridge._poll_connect_completion(refused), 10061)
 
     def test_dcb_and_timeouts_layout(self) -> None:
         dcb_fields = {name for name, *_ in hgcs_bridge._DCB._fields_}

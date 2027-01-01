@@ -168,15 +168,45 @@ export interface ParserStats {
   bytesRx: number;
   droppedBytes: number;
   unknownPackets: number;
+  /** Packets lost, inferred from MAVLink sequence gaps (per sender). */
+  droppedPackets: number;
+  /** Number of times a sequence gap was observed. */
+  seqGapEvents: number;
 }
 
+/** Packet-loss percentage from parser stats: dropped / (rx + dropped). */
+export function packetLossPercent(stats: ParserStats): number {
+  const total = stats.rxPackets + stats.droppedPackets;
+  return total > 0 ? (stats.droppedPackets / total) * 100 : 0;
+}
+
+const freshStats = (): ParserStats => ({
+  rxPackets: 0, crcErrors: 0, bytesRx: 0, droppedBytes: 0,
+  unknownPackets: 0, droppedPackets: 0, seqGapEvents: 0,
+});
+
 export class MavlinkParser {
-  stats: ParserStats = { rxPackets: 0, crcErrors: 0, bytesRx: 0, droppedBytes: 0, unknownPackets: 0 };
+  stats: ParserStats = freshStats();
   private buffer = new Uint8Array(0);
+  /** Last sequence number seen per sender, key `${sysid}:${compid}`. */
+  private lastSeqBySender = new Map<string, number>();
 
   reset(): void {
     this.buffer = new Uint8Array(0);
-    this.stats = { rxPackets: 0, crcErrors: 0, bytesRx: 0, droppedBytes: 0, unknownPackets: 0 };
+    this.stats = freshStats();
+    this.lastSeqBySender.clear();
+  }
+
+  private trackSeq(sysid: number, compid: number, seq: number): void {
+    const key = `${sysid}:${compid}`;
+    const last = this.lastSeqBySender.get(key);
+    this.lastSeqBySender.set(key, seq);
+    if (last === undefined) return; // first packet from this sender
+    const gap = (seq - last - 1 + 256) % 256;
+    if (gap > 0) {
+      this.stats.droppedPackets += gap;
+      this.stats.seqGapEvents++;
+    }
   }
 
   push(data: Uint8Array): MavMessage[] {
@@ -240,6 +270,7 @@ export class MavlinkParser {
         raw, timestamp: Date.now(), version,
       });
       this.stats.rxPackets++;
+      this.trackSeq(sysid, compid, seq);
       this.buffer = buf.slice(frameLen);
     }
     return out;

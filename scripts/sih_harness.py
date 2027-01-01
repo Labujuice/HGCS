@@ -12,7 +12,15 @@ the HGCS bridge forwards that TTY to a virtual ttyACM symlink, and
 scripts/sih_drive.mjs drives it with the exact frontend TS MAVLink stack
 (the same code the browser runs over Web Serial).
 
-PX4 source: $PX4_DIR or ~/workspace/ekf-tuning/px4-v118 (fallback px4-sitl).
+PX4 source: $PX4_DIR (required; no author-local fallback paths). It must
+point at a PX4-Autopilot checkout with an SIH-capable SITL build, i.e.
+$PX4_DIR/build/px4_sitl_default/bin/px4 exists. To get one:
+    git clone https://github.com/PX4/PX4-Autopilot.git
+    cd PX4-Autopilot && git checkout v1.18.0   # version this harness targets
+    make px4_sitl_default                      # builds bin/px4 (SIH airframes
+                                               # 10040/10041 are in the tree)
+    PX4_DIR=$PWD python3 scripts/sih_harness.py both
+See scripts/README.md.
 """
 import os
 import pty
@@ -34,12 +42,13 @@ AIRFRAMES = {
 
 
 def find_px4() -> str:
-    for cand in [os.environ.get("PX4_DIR", ""),
-                 os.path.expanduser("~/workspace/ekf-tuning/px4-v118"),
-                 os.path.expanduser("~/workspace/ekf-tuning/px4-sitl")]:
-        if cand and os.path.exists(os.path.join(cand, "build/px4_sitl_default/bin/px4")):
-            return cand
-    raise SystemExit("PX4 SIH binary not found (set PX4_DIR)")
+    cand = os.environ.get("PX4_DIR", "")
+    if cand and os.path.exists(os.path.join(cand, "build/px4_sitl_default/bin/px4")):
+        return cand
+    raise SystemExit(
+        "PX4 SIH binary not found: set PX4_DIR to a PX4-Autopilot checkout "
+        "with build/px4_sitl_default/bin/px4 (build it with "
+        "`make px4_sitl_default`; see scripts/README.md)")
 
 
 def make_pty_pump():
@@ -95,10 +104,15 @@ def run_one(kind: str) -> int:
             stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True)
 
     if kind == "fixedwing":
-        # FW SIH: EKF yaw never aligns with default mag fusion on ground
-        # ("Preflight Fail: no heading reference", arm denied). Force mag
-        # fusion like the SIH rover airframe (EKF2_MAG_TYPE=1); it must be
-        # persisted before EKF2 starts, so pre-boot once, save, reboot.
+        # FW SIH harness-only parameters (documented in scripts/README.md
+        # and the sih_drive.mjs header; not real-vehicle recommendations):
+        # EKF2_MAG_TYPE=1: EKF yaw never aligns with default mag fusion on
+        # the ground in FW SIH ("Preflight Fail: no heading reference", arm
+        # denied). 1 = fuse magnetometer heading directly, like the SIH
+        # rover airframe. RWTO_TKOFF=0: no runway exists in SIH, so the
+        # runway-takeoff requirement would make AUTO MISSION takeoff
+        # infeasible. Both must be persisted before EKF2 starts, so
+        # pre-boot once, save, reboot.
         pre = start_px4()
         time.sleep(9)
         for cmd in ["param set EKF2_MAG_TYPE 1", "param set RWTO_TKOFF 0", "param save", "shutdown"]:

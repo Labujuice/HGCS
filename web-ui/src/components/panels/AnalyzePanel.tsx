@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { HGCSApi, LogEntryView } from "../../app/api";
 import { ulogHeaderStats, dataflashStats } from "../../features/logs";
+import { downloadBlob } from "../format";
 
 export const AnalyzePanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
   const v = api.activeSysid != null ? api.vehicles[api.activeSysid] : undefined;
@@ -29,7 +30,7 @@ export const AnalyzePanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
     series.forEach((p, i) => {
       const x = (i / (series.length - 1)) * (W - 20) + 10;
       const y = H - 15 - ((p.v - min) / span) * (H - 40);
-      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     });
     ctx.stroke();
     ctx.fillStyle = "#e5edf7";
@@ -80,7 +81,16 @@ export const AnalyzePanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
           <div className="hgcs-row">
             <input className="hgcs-input" value={ftpPath} onChange={(e) => setFtpPath(e.target.value)} />
             <button className="hgcs-btn small" disabled={!v} onClick={async () => setFtpOut(await api.mavftpList(ftpPath).catch((e) => `FTP failed: ${e.message}`))}>List</button>
+            <button className="hgcs-btn small" disabled={!v || !api.mavftpDownload} onClick={async () => {
+              try {
+                const data = await api.mavftpDownload!(ftpPath);
+                const name = ftpPath.split("/").filter(Boolean).pop() || "mavftp-download.bin";
+                downloadBlob(name, new Blob([data as any]));
+                setFtpOut(`Downloaded ${ftpPath}: ${data.length} bytes`);
+              } catch (e: any) { setFtpOut(`FTP download failed: ${e.message}`); }
+            }}>Download file</button>
           </div>
+          <div style={{ fontSize: 11, opacity: 0.75 }}>List a directory, or enter a file path (e.g. /APM/LOGS/00000001.BIN) and Download file.</div>
           {ftpOut && <div className="hgcs-mono hgcs-scroll">{ftpOut}</div>}
         </div>
       )}
@@ -101,8 +111,7 @@ export const AnalyzePanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
                   <td>{l.timeUtc ? new Date(l.timeUtc * 1000).toLocaleString() : "—"}</td>
                   <td><button className="hgcs-btn small" onClick={async () => {
                     const data = await api.downloadLog(l.id, l.size);
-                    const a = document.createElement("a");
-                    a.href = URL.createObjectURL(new Blob([data as any])); a.download = `log-${l.id}.bin`; a.click();
+                    downloadBlob(`log-${l.id}.bin`, new Blob([data as any]));
                     setStatus(`Downloaded log ${l.id}: ${data.length} bytes`);
                   }}>Download</button></td></tr>
               ))}
@@ -144,10 +153,9 @@ export const AnalyzePanel: React.FC<{ api: HGCSApi }> = ({ api }) => {
 
       <div className="hgcs-card"><h3>Event log</h3>
         <div className="hgcs-scroll hgcs-mono">{api.eventLog.slice(-60).join("\n")}</div>
-        <button className="hgcs-btn small" onClick={() => {
-          const a = document.createElement("a");
-          a.href = URL.createObjectURL(new Blob([api.eventLog.join("\n")])); a.download = "hgcs-events.log"; a.click();
-        }}>Export event log</button>
+        <button className="hgcs-btn small" onClick={() =>
+          downloadBlob("hgcs-events.log", new Blob([api.eventLog.join("\n")]))
+        }>Export event log</button>
       </div>
     </>
   );

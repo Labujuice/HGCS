@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
+import { escapeHtml } from "./format";
 
 // Fix Leaflet marker icon paths
 delete (L.Icon.Default.prototype as any)._getIconUrl;
@@ -20,6 +21,8 @@ export interface Waypoint {
   altitude: number;
   hold_time?: number;
   radius?: number;
+  /** Index into plan.mission this marker came from (drag updates in place). */
+  missionIndex?: number;
 }
 
 export interface MapVehicle {
@@ -42,15 +45,15 @@ interface MapProps {
   onSelectWp: (idx: number | null) => void;
   isFlyView: boolean;
   onMapGuidedAction?: (
-    action: "go_to" | "orbit",
+    action: "go_to" | "orbit" | "roi",
     lat: number,
     lon: number
   ) => void;
   editMode: "none" | "waypoint" | "survey" | "fence" | "rally" | "roi";
   tileUrl?: string;
   tileAttribution?: string;
-  fencePolygons?: Array<Array<{ latitude: number; longitude: number }>>;
-  fenceCircles?: Array<{ latitude: number; longitude: number; radius: number }>;
+  fencePolygons?: Array<{ inclusion: boolean; points: Array<{ latitude: number; longitude: number }> }>;
+  fenceCircles?: Array<{ latitude: number; longitude: number; radius: number; inclusion?: boolean }>;
   rallyPoints?: Array<{ latitude: number; longitude: number }>;
   adsbTraffic?: Array<{ icao: number; latitude: number; longitude: number; heading: number; callsign: string }>;
   homePoint?: { latitude: number; longitude: number } | null;
@@ -180,7 +183,8 @@ export const FlightMap: React.FC<MapProps> = ({
         popupEl.innerHTML = `
           <div style="font-family:monospace;font-size:9px;font-weight:bold;margin-bottom:5px;color:#7c3aed;border-bottom:1px solid #374151;padding-bottom:3px;">GUIDED ACTION</div>
           <button class="popup-btn go-to" style="display:block;width:100%;text-align:left;background:#0f172a;color:#38bdf8;border:1px solid #0284c7;padding:4px 8px;border-radius:4px;margin-bottom:4px;font-size:10px;cursor:pointer;font-weight:700;">📍 Go To Here</button>
-          <button class="popup-btn orbit" style="display:block;width:100%;text-align:left;background:#0f172a;color:#f472b6;border:1px solid #db2777;padding:4px 8px;border-radius:4px;font-size:10px;cursor:pointer;font-weight:700;">🔄 Orbit Here</button>
+          <button class="popup-btn orbit" style="display:block;width:100%;text-align:left;background:#0f172a;color:#f472b6;border:1px solid #db2777;padding:4px 8px;border-radius:4px;margin-bottom:4px;font-size:10px;cursor:pointer;font-weight:700;">🔄 Orbit Here</button>
+          <button class="popup-btn roi" style="display:block;width:100%;text-align:left;background:#0f172a;color:#fbbf24;border:1px solid #d97706;padding:4px 8px;border-radius:4px;font-size:10px;cursor:pointer;font-weight:700;">🎯 ROI Here</button>
         `;
         L.popup({ closeButton: false })
           .setLatLng(e.latlng)
@@ -192,6 +196,10 @@ export const FlightMap: React.FC<MapProps> = ({
         });
         popupEl.querySelector(".orbit")?.addEventListener("click", () => {
           onMapGuidedActionRef.current?.("orbit", lat, lng);
+          map.closePopup();
+        });
+        popupEl.querySelector(".roi")?.addEventListener("click", () => {
+          onMapGuidedActionRef.current?.("roi", lat, lng);
           map.closePopup();
         });
       } else {
@@ -207,7 +215,7 @@ export const FlightMap: React.FC<MapProps> = ({
             altitude: command === "TAKEOFF" ? 30.0 : 50.0,
             hold_time: command === "WAYPOINT" ? 5 : undefined,
           };
-          let nextWps = [...currentWps];
+          const nextWps = [...currentWps];
           if (currentWps.length > 0 && currentWps[currentWps.length - 1].command === "RTL") {
             nextWps.splice(currentWps.length - 1, 0, newWp);
           } else {
@@ -303,15 +311,15 @@ export const FlightMap: React.FC<MapProps> = ({
         <div style="font-family:monospace;font-size:11px;padding:6px 8px;line-height:1.5;min-width:150px;">
           <div style="font-weight:800;border-bottom:1px solid #374151;padding-bottom:4px;margin-bottom:5px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
             <span style="color:${isActive ? "#10B981" : "#94a3b8"};">UAV #${id}</span>
-            <span style="font-size:9px;background:rgba(14,165,233,0.15);padding:1px 5px;border-radius:3px;color:#38bdf8;border:1px solid rgba(14,165,233,0.3);">${vehicle.mode}</span>
+            <span style="font-size:9px;background:rgba(14,165,233,0.15);padding:1px 5px;border-radius:3px;color:#38bdf8;border:1px solid rgba(14,165,233,0.3);">${escapeHtml(vehicle.mode)}</span>
           </div>
           <div style="display:grid;grid-template-columns:auto auto;gap:2px 10px;">
             <span style="color:#6b7280;font-size:9px;">Autopilot</span>
-            <span style="font-weight:700;color:#a78bfa;">${vehicle.autopilot || "PX4"}</span>
+            <span style="font-weight:700;color:#a78bfa;">${escapeHtml(vehicle.autopilot || "PX4")}</span>
             <span style="color:#6b7280;font-size:9px;">Altitude</span>
             <span style="font-weight:700;color:#38bdf8;">${(vehicle.altitude ?? 0).toFixed(1)} m</span>
             <span style="color:#6b7280;font-size:9px;">Heading</span>
-            <span style="font-weight:700;color:#fbbf24;">${vehicle.heading}°</span>
+            <span style="font-weight:700;color:#fbbf24;">${escapeHtml(Math.round(vehicle.heading))}°</span>
             <span style="color:#6b7280;font-size:9px;">Lat</span>
             <span style="color:#a78bfa;font-size:10px;">${vehicle.latitude.toFixed(5)}</span>
             <span style="color:#6b7280;font-size:9px;">Lon</span>
@@ -654,17 +662,19 @@ export const FlightMap: React.FC<MapProps> = ({
     if (!group) return;
     group.clearLayers();
     fencePolygons.forEach((poly) => {
-      if (poly.length >= 2) L.polygon(poly.map((p) => [p.latitude, p.longitude] as [number, number]),
-        { color: "#ef4444", fillColor: "#ef4444", fillOpacity: 0.08, weight: 2 }).addTo(group);
-      poly.forEach((p) => L.circleMarker([p.latitude, p.longitude], { radius: 4, color: "#ef4444" }).addTo(group));
+      const pts = (poly as any).points ?? poly;
+      const color = (poly as any).inclusion === false ? "#ef4444" : "#22c55e";
+      if (pts.length >= 2) L.polygon(pts.map((p: any) => [p.latitude, p.longitude] as [number, number]),
+        { color, fillColor: color, fillOpacity: 0.08, weight: 2 }).addTo(group);
+      pts.forEach((p: any) => L.circleMarker([p.latitude, p.longitude], { radius: 4, color }).addTo(group));
     });
     fenceCircles.forEach((c) => L.circle([c.latitude, c.longitude],
-      { radius: c.radius, color: "#f97316", fillOpacity: 0.06, weight: 2 }).addTo(group));
+      { radius: c.radius, color: c.inclusion === false ? "#ef4444" : "#22c55e", fillOpacity: 0.06, weight: 2 }).addTo(group));
     rallyPoints.forEach((p, i) => L.marker([p.latitude, p.longitude], {
       icon: L.divIcon({ html: `<div style="background:#eab308;color:#111;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:10px;border:2px solid #fff">R${i + 1}</div>`, className: "rally-div", iconSize: [22, 22], iconAnchor: [11, 11] }),
     }).addTo(group));
     adsbTraffic.forEach((t) => L.marker([t.latitude, t.longitude], {
-      icon: L.divIcon({ html: `<div style="transform:rotate(${t.heading}deg);color:#facc15;font-size:18px">✈</div><div style="color:#facc15;font-size:8px;font-family:monospace">${t.callsign || t.icao}</div>`, className: "adsb-div", iconSize: [30, 30], iconAnchor: [15, 15] }),
+      icon: L.divIcon({ html: `<div style="transform:rotate(${Number.isFinite(t.heading) ? t.heading : 0}deg);color:#facc15;font-size:18px">✈</div><div style="color:#facc15;font-size:8px;font-family:monospace">${escapeHtml(t.callsign || t.icao)}</div>`, className: "adsb-div", iconSize: [30, 30], iconAnchor: [15, 15] }),
     }).addTo(group));
     if (homePoint) L.marker([homePoint.latitude, homePoint.longitude], {
       icon: L.divIcon({ html: `<div style="background:#0ea5e9;color:#fff;border-radius:4px;padding:1px 5px;font-weight:800;font-size:10px;border:1px solid #fff">HOME</div>`, className: "home-div", iconSize: [44, 18], iconAnchor: [22, 9] }),
@@ -758,7 +768,7 @@ export const FlightMap: React.FC<MapProps> = ({
           pointerEvents: "none",
         }}
       >
-        Double-click map → add waypoint (Plan mode) • Click drone marker → details
+        Double-click map → Go To / Orbit / ROI (Fly) or add waypoint (Plan) • Click drone marker → details
       </div>
     </div>
   );

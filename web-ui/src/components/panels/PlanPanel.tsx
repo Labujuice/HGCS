@@ -5,7 +5,8 @@ import { exportPlan, importPlan, exportKML, importKML, exportGPX, importGPX } fr
 import type { MissionItem } from "../../features/planio";
 import { corridorScan, structureToMission, surveyToMission } from "../../features/survey";
 import { fixedWingTakeoffPattern, fixedWingLandingPattern } from "../../features/fwplan";
-import { missionStats, terrainProfile, buildElevationUrl, parseElevationResponse } from "../../features/geo";
+import { missionStats, buildElevationUrl, parseElevationResponse } from "../../features/geo";
+import { formatDistance, downloadText } from "../format";
 
 export type EditMode = "none" | "waypoint" | "survey" | "fence" | "rally" | "roi";
 interface Props {
@@ -22,14 +23,10 @@ const COMMANDS: Array<[number, string]> = [
   [22, "Takeoff"], [16, "Waypoint"], [19, "Loiter Time"], [18, "Loiter Turns"],
   [17, "Loiter Unlim"], [21, "Land"], [20, "RTL"], [84, "VTOL Takeoff"], [85, "VTOL Land"],
   [177, "Jump"], [178, "Change Speed"], [179, "Set Home"], [180, "Set Parameter"],
-  [181, "Set Relay"], [182, "Repeat Servo"], [183, "Set Servo"], [80, "ROI"],
+  [181, "Set Relay"], [182, "Repeat Relay"], [184, "Repeat Servo"], [183, "Set Servo"], [80, "ROI"],
 ];
 
-function download(name: string, text: string) {
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-  a.download = name; a.click();
-}
+const download = downloadText; // revokes its object URL
 
 export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyPoints, setSurveyPoints, selectedWp, setSelectedWp }) => {
   const plan = api.plan;
@@ -100,11 +97,26 @@ export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyP
       if (!pts.length) { setStatus("No geo mission items for terrain"); return; }
       const url = buildElevationUrl(pts.map((i) => ({ lat: i.lat, lon: i.lon })) as any);
       const res = await fetch(url);
+      if (!res.ok) throw new Error(`elevation HTTP ${res.status}`);
       const elev = parseElevationResponse(await res.json());
-      let idx = 0;
-      const profile = terrainProfile(plan.mission.filter((i) => i.lat !== 0) as any, () => elev[idx++] ?? 0);
-      setTerrain(profile.map((p, i) => `#${i + 1} ground=${p.terrainM.toFixed(0)}m wpAlt=${p.alt.toFixed(0)}m clearance=${p.clearanceM.toFixed(0)}m`).join("\n"));
-      setStatus("Terrain profile fetched (Open-Meteo elevation)");
+      // Waypoint alt is relative to home (frame 3); terrain elevation is
+      // AMSL. Convert via home AMSL = vehicle altMsl - altRel so clearance
+      // compares AMSL with AMSL, never AGL minus AMSL.
+      const v = api.activeSysid != null ? api.vehicles[api.activeSysid] : undefined;
+      const homeAmsl = v && (v.altMsl !== 0 || v.altRel !== 0)
+        ? v.altMsl - v.altRel
+        : (plan.home?.alt ?? null);
+      if (homeAmsl == null) {
+        setTerrain(pts.map((pt, i) => `#${i + 1} ground=${(elev[i] ?? 0).toFixed(0)}m AMSL wpAlt=${pt.alt.toFixed(0)}m rel-home clearance=unknown (no vehicle/home AMSL)`).join("\n"));
+        setStatus("Terrain fetched; connect a vehicle (or set home) for clearance");
+        return;
+      }
+      setTerrain(pts.map((pt, i) => {
+        const groundAmsl = elev[i] ?? 0;
+        const wpAmsl = homeAmsl + pt.alt;
+        return `#${i + 1} ground=${groundAmsl.toFixed(0)}m AMSL wp=${wpAmsl.toFixed(0)}m AMSL (${pt.alt.toFixed(0)}m rel) clearance=${(wpAmsl - groundAmsl).toFixed(0)}m`;
+      }).join("\n"));
+      setStatus(`Terrain profile fetched (Open-Meteo elevation, home AMSL ${homeAmsl.toFixed(0)}m)`);
     } catch (e: any) { setStatus(`Terrain fetch failed (offline?): ${e.message}`); }
   };
 
@@ -118,7 +130,7 @@ export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyP
       <div className="hgcs-card">
         <h3>Plan edit mode (double-click map)</h3>
         <div className="hgcs-tabs">
-          {(["waypoint", "survey", "fence", "rally", "none"] as EditMode[]).map((m) => (
+          {(["waypoint", "survey", "fence", "rally", "roi", "none"] as EditMode[]).map((m) => (
             <button key={m} className={editMode === m ? "active" : ""} onClick={() => setEditMode(m)}>{m}</button>
           ))}
         </div>
@@ -128,7 +140,7 @@ export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyP
           <button className="hgcs-btn small" onClick={() => { const t = localStorage.getItem("hgcs-plan"); if (t) { api.setPlan(importPlan(t)); setStatus("Loaded local plan"); } }}>Load local</button>
           <button className="hgcs-btn small" onClick={() => setMission([])}>Clear editor</button>
         </div>
-        <div>Mission: {stats.count} items · {(stats.distanceM / 1000).toFixed(2)} km · ETA {(stats.etaSec / 60).toFixed(1)} min @10m/s</div>
+        <div>Mission: {stats.count} items · {formatDistance(stats.distanceM, api.settings.units)} · ETA {(stats.etaSec / 60).toFixed(1)} min @10m/s</div>
         {status && <div className="hgcs-notice">{status}</div>}
       </div>
 
@@ -150,8 +162,8 @@ export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyP
                   <td><input className="hgcs-input" style={{ width: 56 }} type="number" value={it.alt} onChange={(e) => updateItem(i, { alt: +e.target.value })} /></td>
                   <td><input className="hgcs-input" style={{ width: 48 }} type="number" value={it.param1} onChange={(e) => updateItem(i, { param1: +e.target.value })} /></td>
                   <td>
-                    <button className="hgcs-btn small" onClick={() => i > 0 && setMission(plan.mission.map((x, j) => j === i - 1 ? plan.mission[i] : j === i ? plan.mission[i - 1] : x))}>↑</button>
-                    <button className="hgcs-btn small" onClick={() => setMission(plan.mission.filter((_, j) => j !== i))}>✕</button>
+                    <button className="hgcs-btn small" onClick={(e) => { e.stopPropagation(); if (i > 0) setMission(plan.mission.map((x, j) => j === i - 1 ? plan.mission[i] : j === i ? plan.mission[i - 1] : x)); }}>↑</button>
+                    <button className="hgcs-btn small" onClick={(e) => { e.stopPropagation(); setMission(plan.mission.filter((_, j) => j !== i)); }}>✕</button>
                   </td>
                 </tr>
               ))}
@@ -194,14 +206,35 @@ export const PlanPanel: React.FC<Props> = ({ api, editMode, setEditMode, surveyP
 
       <div className="hgcs-card">
         <h3>Geofence / Rally</h3>
-        <div>Fence polygons: {plan.fence.polygons.length} ({plan.fence.polygons.map((p) => p.length).join(",") || "—"} pts) · circles: {plan.fence.circles.length}</div>
+        <div>Fence polygons: {plan.fence.polygons.length} · circles: {plan.fence.circles.length} (green=inclusion/protected, red=exclusion/no-fly)</div>
+        {plan.fence.polygons.map((poly: any, i: number) => (
+          <div key={`poly-${i}`} className="hgcs-row">
+            <span>Polygon {i + 1}: {(poly.points ?? poly).length} pts — {poly.inclusion === false ? "EXCLUSION (no-fly)" : "INCLUSION (protected)"}</span>
+            <button className="hgcs-btn small" onClick={() => api.setPlan({ ...plan, fence: { ...plan.fence,
+              polygons: plan.fence.polygons.map((q: any, j: number) => j === i ? { inclusion: q.inclusion === false, points: q.points ?? q } : q) } })}>
+              Toggle inclusion</button>
+          </div>
+        ))}
+        {plan.fence.circles.map((c: any, i: number) => (
+          <div key={`circ-${i}`} className="hgcs-row">
+            <span>Circle {i + 1}: r{c.radius}m — {c.inclusion === false ? "EXCLUSION (no-fly)" : "INCLUSION (protected)"}</span>
+            <button className="hgcs-btn small" onClick={() => api.setPlan({ ...plan, fence: { ...plan.fence,
+              circles: plan.fence.circles.map((q: any, j: number) => j === i ? { ...q, inclusion: q.inclusion === false } : q) } })}>
+              Toggle inclusion</button>
+          </div>
+        ))}
         <div>Rally points: {plan.rally.length}</div>
         <div className="hgcs-row">
           <button className="hgcs-btn small" onClick={() => {
             const v = api.activeSysid != null ? api.vehicles[api.activeSysid] : undefined;
             const lat = v?.lat ?? 24.7746, lon = v?.lon ?? 121.0446;
-            api.setPlan({ ...plan, fence: { ...plan.fence, circles: [...plan.fence.circles, { lat, lon, radius: 200 }] } });
-          }}>Add fence circle r200 @vehicle</button>
+            api.setPlan({ ...plan, fence: { ...plan.fence, circles: [...plan.fence.circles, { lat, lon, radius: 200, inclusion: true }] } });
+          }}>Add inclusion circle r200 @vehicle</button>
+          <button className="hgcs-btn small" onClick={() => {
+            const v = api.activeSysid != null ? api.vehicles[api.activeSysid] : undefined;
+            const lat = v?.lat ?? 24.7746, lon = v?.lon ?? 121.0446;
+            api.setPlan({ ...plan, fence: { ...plan.fence, circles: [...plan.fence.circles, { lat, lon, radius: 200, inclusion: false }] } });
+          }}>Add exclusion circle r200 @vehicle</button>
           <button className="hgcs-btn small" onClick={() => api.setPlan({ ...plan, fence: { polygons: [], circles: [] } })}>Clear fence</button>
           <button className="hgcs-btn small" onClick={() => api.setPlan({ ...plan, rally: [] })}>Clear rally</button>
         </div>

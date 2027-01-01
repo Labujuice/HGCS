@@ -79,14 +79,28 @@ function samplePlan(): PlanData {
     ],
     fence: {
       polygons: [
-        [
-          { lat: 24.79, lon: 120.96 },
-          { lat: 24.79, lon: 120.98 },
-          { lat: 24.81, lon: 120.98 },
-          { lat: 24.81, lon: 120.96 },
-        ],
+        {
+          inclusion: true,
+          points: [
+            { lat: 24.79, lon: 120.96 },
+            { lat: 24.79, lon: 120.98 },
+            { lat: 24.81, lon: 120.98 },
+            { lat: 24.81, lon: 120.96 },
+          ],
+        },
+        {
+          inclusion: false,
+          points: [
+            { lat: 24.82, lon: 120.99 },
+            { lat: 24.82, lon: 121.0 },
+            { lat: 24.83, lon: 121.0 },
+          ],
+        },
       ],
-      circles: [{ lat: 24.8, lon: 120.97, radius: 500 }],
+      circles: [
+        { lat: 24.8, lon: 120.97, radius: 500, inclusion: true },
+        { lat: 24.85, lon: 121.02, radius: 100, inclusion: false },
+      ],
     },
     rally: [{ lat: 24.8005, lon: 120.9705, alt: 40 }],
   };
@@ -255,12 +269,24 @@ test("geo: pointInPolygon + fenceViolation", () => {
   assert.equal(pointInPolygon({ lat: 0, lon: 0.5 }, square), true); // boundary
   assert.equal(pointInPolygon({ lat: 0.5, lon: 0.5 }, []), false);
 
-  const fence = { polygons: [square], circles: [{ lat: 0.5, lon: 0.5, radius: 1000 }] };
+  const fence = {
+    polygons: [{ inclusion: true, points: square }],
+    circles: [{ lat: 0.5, lon: 0.5, radius: 1000, inclusion: true }],
+  };
   assert.equal(fenceViolation({ lat: 0.5, lon: 0.5 }, fence).violated, false);
   const out = fenceViolation({ lat: 0.9, lon: 0.9 }, fence); // in polygon, outside circle
   assert.equal(out.violated, true);
   assert.equal(out.reasons.length, 1);
   assert.equal(fenceViolation({ lat: 5, lon: 5 }, { polygons: [], circles: [] }).violated, false);
+  // Exclusion (no-fly) zones: inside one is a violation, outside is fine --
+  // the inverse of inclusion, and the PR#9 P0 was confusing the two.
+  const noFly = {
+    polygons: [{ inclusion: false, points: square }],
+    circles: [{ lat: 5, lon: 5, radius: 1000, inclusion: false }],
+  };
+  assert.equal(fenceViolation({ lat: 0.5, lon: 0.5 }, noFly).violated, true);
+  assert.equal(fenceViolation({ lat: 5, lon: 5 }, noFly).violated, true);
+  assert.equal(fenceViolation({ lat: 2, lon: 2 }, noFly).violated, false);
 });
 
 // ------------------------------------------------------------------ survey

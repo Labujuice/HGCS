@@ -14,16 +14,43 @@ HGCS 現在是**全前端**地面站: MAVLink 解析/組包、任務/參數協�
   小界面是本地 web 界面 (stdlib http.server, 自動開瀏覽器) + CLI, 三平台同一界面。
   Windows 虛擬端接 com0com 虛擬 COM pair (一次性驅動安裝, 見 bridge/README.md),
   COM 開啟用 ctypes Win32 API, 不依賴 pyserial。
+  > ⚠️ **未實測警告**: Linux/macOS 的虛擬裝置是 PTY + symlink (如 `/tmp/ttyACM_HGCS`)。
+  > Chrome Web Serial 在 Linux 上列舉的是 udev 管理的 tty 裝置, **從未實測能列舉到
+  > `/tmp` 下的 symlink, 很可能選不到** (見 bridge/README.md)。bridge 的位元組轉發
+  > 本身有 loopback 測試, 但「瀏覽器選得到虛擬裝置」這一步未驗證, 不要當成已通。
+  > 真實 `/dev/ttyACM*` / `/dev/ttyUSB*` / COM 裝置不受此限。
 - **模擬輸入以 PX4 SIH 為準** (copter `sihsim_quadx` + fixed-wing `sihsim_airplane`),
   Mock 為離線 fallback。SIH harness: `python3 scripts/sih_harness.py copter|fixedwing|both`
   (SIH -> PTY serial -> bridge -> 虛擬 ttyACM -> 前端 MAVLink 堆疊)。
 - **QGC 功能對齊計分**: 分母 88 項, 目標 >=71 (80.7%), 未測不計分。
+  目前 **81/88 = 92.0%** (2027-01-01 PR#9 第三方 review 修復後誠實重算,
+  原宣稱 83/88 灌水已扣回 F5/I8; 逐條對照見 docs/reports/pr9-fix-report.md),
   見 [docs/QGC_PARITY_SCORECARD.md](docs/QGC_PARITY_SCORECARD.md)、
-  [docs/ISSUE-qgc-parity.md](docs/ISSUE-qgc-parity.md)、里程碑截圖/報告 [docs/reports/](docs/reports/)。
+  [docs/ISSUE-qgc-parity.md](docs/ISSUE-qgc-parity.md)。
 
-![Fly mock](docs/reports/milestone-10pct.png)
-![Plan](docs/reports/view-plan.png)
-![Analyze](docs/reports/view-analyze.png)
+里程碑截圖 (Fly/Plan/Analyze/Setup/Settings/FW/影片/PWA) 因 PNG 未隨 PR 上傳,
+改以 HTML 報告另行交付, 不在此引用會破圖的相對連結; 本機 repo 的
+`docs/reports/` 目錄內有截圖檔與里程碑報告可直接開啟。
+
+### 環境需求
+
+- **Node.js >= 22.6** (硬性需求, 見 `web-ui/package.json` 的 `engines`):
+  測試與 `scripts/sih_drive.mjs` 靠 Node type-stripping 直接 import `.ts`,
+  Node 20 會直接失敗 (`ERR_UNKNOWN_FILE_EXTENSION`)。
+- Python 3 (bridge / SIH harness, 純標準函式庫, 零 pip 依賴)。
+- 桌面 Chromium 系瀏覽器 + HTTPS/localhost (Web Serial); Safari/iOS 不支援。
+- PX4 SIH harness 另需自備 PX4 build, 以 `PX4_DIR` 指定 (見 scripts/README.md)。
+
+### 開發備註 (誠實記錄, PR#9 review P2)
+
+- Bundle: `vite.config.ts` 以 manualChunks 拆出 react/leaflet/hls;
+  app chunk 約 209 kB, 但 **hls chunk 本身約 580 kB (gzip 181 kB) 仍超過
+  Vite 500 kB 警告線**。徹底解法是 FlyPanel 對 hls.js 改 dynamic import
+  懶載入 (src 變更, 待處理), 不是調高 chunkSizeWarningLimit 藏警告。
+- `npm audit`: review 時 `npm ci` 報 19 個漏洞 (含 2 critical, 6 high)。
+  本 sandbox 的 registry policy 擋 audit endpoint (`policy_denied`),
+  無法在此重驗數字; 未擅自 major upgrade 破壞相依, 需在一般網路環境
+  跑 `npm audit` 後逐項評估。
 
 ### 啟動
 
@@ -132,7 +159,7 @@ HGCS/
 
 ### 🛠️ 環境配置與依賴安裝
 
-系統需安裝 **Node.js (≥ 20)** 與 **Python (≥ 3.10)**。
+系統需安裝 **Node.js (≥ 22.6)** 與 **Python (≥ 3.10)**。(舊版文件曾寫 Node ≥ 20, 已更正: 測試在 Node 20 會直接失敗。)
 
 #### 前端網頁層
 ```bash
@@ -263,7 +290,7 @@ HGCS/
 
 ### 🛠️ Setup & Prerequisites
 
-Requires **Node.js (≥ 20)** and **Python (≥ 3.10)**.
+Requires **Node.js (≥ 22.6)** and **Python (≥ 3.10)**. (Earlier docs said Node ≥ 20; corrected — the test suite fails outright on Node 20.)
 
 #### Frontend Web UI
 ```bash
